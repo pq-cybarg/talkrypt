@@ -1,0 +1,70 @@
+# Formal-verification abstraction-gap register (AUD-FV-1)
+
+Status: audit artifact for plan 0006, Workstream B (formal verification). This
+register states, for each machine-checked proof, **what is proven** and — the point
+of the document — **the gap between the formal model and the shipped Rust/wire
+code**. A proof is only as strong as the fidelity of its model to the artifact; an
+honest audit names where the model abstracts, so a reader never over-reads a green
+checkmark. Nothing here is a certification claim (see `README.md` banner).
+
+## How to read this
+
+Each module proves a property over an *abstract model* written in F* (or EasyCrypt
+for the game-based crypto proofs). The model is hand-written to mirror the Rust, not
+extracted from it, so the **abstraction gap** column is where trust is still placed
+in human review + tests rather than in the proof. "Closed by" names the control that
+covers the gap (a differential test, a fuzz target, a KAT, or code review).
+
+## F* modules (all 11 discharged under the pinned F* v2026.07.05)
+
+| Module | Proves | Abstraction gap | Gap closed by |
+|--------|--------|-----------------|---------------|
+| `EngineAuth.fst` (18 thms) | single committer per epoch (I1); join-admission ordering & attribution (I4/G2); handoff/standby/vote authority; committing-takeover single-authority | models the authority state machine over abstract epochs/leaves/signatures; does not model the byte-level `Frame` decoder or ML-DSA internals (signatures are an abstract `valid(sig,msg,key)` predicate) | `Frame` round-trip fuzz (`engine_frame`, AUD-FZ-1); the ML-DSA/KMAC primitives are covered by KATs (R-5) and the EasyCrypt QROM proofs; the handler logic by the `committer_handoff_*`/`bft_quorum_*`/`relay_join_*` test battery |
+| `GossipLiveness.fst` | control-plane relay is loop-free and delivers (Cor 7–8); relay cannot forge (I5) | models the gossip graph + seen-set abstractly; does not model real transport timing/loss | the LoopbackFabric + mesh bridging tests (`gossip_bridges_*`, `multi_hop_*`) |
+| `PresumptiveKey.fst` (5 thms) | no premature ciphertext; key only via a valid Welcome; flush-in-order; no-encrypt-until-keyed (I2) | models the outbound-queue state; does not model the concrete `pending_outbound` Vec or tokio task scheduling | the `presumptive_queue_*` tests + the structural `enable`/`flush` code path |
+| `ProvisionalTrust.fst` | provisional members carry zero trust; nonzero trust ⇒ confirmed (I3) | abstract trust lattice; does not model the roster data structure byte-for-byte | roster/vouch tests; `vouch_parser` fuzz |
+| `RateBound.fst` | token-bucket burst ≤ capacity; ≤ tokens + r·t with refill (I4 quantitative) | models the bucket arithmetic; the Rust `TokenBucket` uses the same integer recurrence | the `TokenBucket` unit tests; arithmetic is 1:1 with the model |
+| `GroupAuth.fst` | per-sender group-message authentication (G1) | abstract signatures | EasyCrypt `GroupAuthQROM.ec`; `treekem_parser` fuzz |
+| `IdentityChain.fst` | identity-chain verification soundness (no forged cert accepted) | abstract cert/sig model; does not model the nested-heap chain decoder | `identity_chain` + `signed_claim` fuzz; `DecodeTotality.fst` for the decoder |
+| `RatchetFS.fst` | Double Ratchet forward secrecy & post-compromise security | abstract KDF chain | EasyCrypt `ConfidentialityQROM.ec`; `ratchet_header` fuzz |
+| `Handshake.fst` | handshake initiator/responder agreement | abstract Noise/KEM | KATs; `kdf` tests |
+| `TreeKemKS.fst` | TreeKEM key-schedule PCS/FS | abstract tree + KDF | `treekem_parser` fuzz; treekem tests |
+| `DecodeTotality.fst` | the flat store-and-forward decoders are total (never panic/diverge) on arbitrary input | models the flat grammar, not the Rust byte reader directly | the proptest differential harness (`linkage_fv`) binds the F* grammar to the literal Rust decoders; Kani proves the Rust decoders in isolation |
+
+## EasyCrypt modules (game-based, QROM)
+
+| Module | Proves | Gap |
+|--------|--------|-----|
+| `GroupAuthQROM.ec` | group-auth EUF-CMA in the quantum random-oracle model | reduction to ML-DSA EUF-CMA, assumed |
+| `ConfidentialityQROM.ec` | message confidentiality (IND-CCA) in QROM | reduction to ML-KEM IND-CCA, assumed |
+| `LeafSigDeriveUnlink.ec` | derived leaf signing keys are unlinkable across groups | KDF modeled as a PRF |
+
+## The three standing, documented gaps (not regressions — inherent)
+
+1. **Signatures/KEMs are abstract predicates in F\*.** The F* proofs assume ML-DSA
+   is EUF-CMA and ML-KEM is IND-CCA; those assumptions are discharged *separately*
+   by the EasyCrypt QROM proofs (reduction-based) and by the NIST ACVP KATs in
+   `crates/crypto/src/selftest.rs` (R-5). No single proof spans "wire bytes →
+   quantum adversary"; this is standard and is stated so no reader over-reads it.
+
+2. **The models are hand-written, not extracted.** A change to the Rust authority
+   logic does not automatically invalidate `EngineAuth.fst`. Mitigation: the proof
+   obligations are cited from the code (SECURITY-AUDIT item comments), the
+   topology-overhaul invariants I1–I5 each name their module, and this register is
+   checked in CI's `formal` job so drift is visible in review. **Proof↔code drift is
+   the top residual FV risk and is tracked here, not closed.**
+
+3. **The nested-heap chain-embedding decoders resist Kani** (documented in the
+   formal-verification-status memory): they are proven total by `DecodeTotality.fst`
+   over a flat grammar model, bound to the real decoders by a proptest differential
+   harness, rather than by a direct Kani proof of the Rust. The Aeneas→F* route for a
+   direct proof is wired (`formal/decoder-totality/`) but needs a VM build step.
+
+## Finding
+
+All 11 F* modules + 3 EasyCrypt modules are discharged under the CI-pinned toolchain
+(F* v2026.07.05). There are **no undischarged proof obligations**. The gaps above are
+*modeling* gaps inherent to interactive FV, each with a named compensating control;
+none is a ship-blocker, and each is surfaced rather than hidden. See
+`AUD-001` in `docs/audit/results.md` for the one FV finding this audit raised (a
+stale branch base, since fixed).
