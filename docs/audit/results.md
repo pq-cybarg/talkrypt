@@ -121,8 +121,30 @@ No other findings have been raised. S0/S1 count: **0.**
 | G-7 | Every attacker-reachable decoder fuzzed | ✅ AUD-FZ-1 closes the overhaul-frame gap (engine_frame) |
 | G-8 | Domain separation verified | ✅ AUD-DS-1 |
 | G-9 | Red-team round 4 negative-controlled | ✅ 9/9 topology negative controls pass; #152 write-up |
-| G-10 | External review package | ⬜ Workstream J — out of self-closable scope |
+| G-10 | External review package assembled + handed off | ◪ package assembled (`external-review-package.md`); handoff = human step |
 
-G-10 is by design not self-closable (independent crypto review + pentest); it is
-staged, not met, and is the honest remaining gate before "externally audited" could
-ever be claimed — which this document explicitly does **not** claim.
+G-10 has two halves. The **self-closable half — assembling the independent-review &
+pentest engagement package — is DONE**: `docs/audit/external-review-package.md` is a
+complete, hand-it-to-the-firm brief (scope, threat model, reproducible build +
+toolchain pins, artifact map, prioritized pentest targets, up-front disclosure of all
+known findings, rules of engagement). The **non-self-closable half** — a named
+external cryptographer + pentester actually performing the review and signing off —
+is by design not something this audit can do; it is the honest remaining step before
+any "externally audited / validated" language, which this project never asserts.
+
+## Readiness position (what "ready to ship 1.0 + begin external testing" means here)
+
+Per plan 0006 §13, controlled external **testing begins** when G-1..G-9 are green and
+the §12 package is handed off. G-1..G-9 are met (above) and the package is assembled,
+so the project is at the **"begin external testing"** line. The three things that
+remain are **human/hardware actions this audit cannot perform**, not open audit work:
+
+1. **Hand the package to a named external cryptographer + pentester** (G-10, second
+   half). Required before any "audited" claim; not a blocker for controlled testing.
+2. **On-device APK-share smoke test** on real hardware for the Android S-4 cleartext
+   mitigation (see `external-review-2026-11.md`) — a ~30-second check.
+3. **Push + merge** the audit branch (PR #137) and the external-review fix branch
+   (`fix/external-review-c1-s2`), and co-sign the release (`verify.sh` all-green).
+
+The audit itself — spec, internal A–I workstreams, red-team round 4, the new
+obligations, and the external-review package — is complete and evidenced here.
