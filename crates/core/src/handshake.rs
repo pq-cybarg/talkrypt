@@ -19,7 +19,6 @@
 //! directions, and no room for field substitution. `sig_r`/`sig_i` differ only by
 //! the domain-separation tag.
 
-use rand::RngCore;
 
 use talkrypt_crypto::suite::SessionHandle;
 use talkrypt_crypto::{CryptoSuite, IdentityKeyPair, IdentityPublic};
@@ -82,8 +81,12 @@ fn decode_identity(r: &mut Reader) -> Result<IdentityPublic> {
 }
 
 fn random_nonce() -> [u8; 32] {
+    // External review C-5 (2026-11): route secret draws through the health-gated
+    // `fill_secure` (which waits on the startup repetition/adaptive-proportion tests
+    // over the OS CSPRNG), matching the stated design, rather than hitting `OsRng`
+    // directly. Same underlying OS generator, with the project's entropy health gate.
     let mut n = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut n);
+    talkrypt_crypto::fill_secure(&mut n);
     n
 }
 

@@ -8,11 +8,14 @@
 //! Enable the `cnsa-sha2` feature to switch to **SHA-384** (SHA-2) for strict
 //! CNSA 2.0 hash alignment.
 
-/// The hash used for HKDF (all KDF steps) and the identity fingerprint.
+/// The identity-fingerprint / safety-number hash (SHA3-384 by default). The
+/// default KDF is KMAC256 (see `kdf`), not HKDF; HKDF-HMAC-SHA384 is used only
+/// under `cnsa-sha2`.
 #[cfg(not(feature = "cnsa-sha2"))]
 pub type Hash = sha3::Sha3_384;
 
-/// The hash used for HKDF and the identity fingerprint (CNSA-2.0 SHA-2 variant).
+/// The identity-fingerprint hash and, under `cnsa-sha2`, the HKDF/HMAC hash
+/// (CNSA-2.0 SHA-2 variant).
 #[cfg(feature = "cnsa-sha2")]
 pub type Hash = sha2::Sha384;
 

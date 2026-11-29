@@ -1,5 +1,5 @@
 //! talkrypt-helper — the desktop **key-custody helper**, a Rust sidecar that
-//! **reuses the audited talkrypt core** (no second-language reimplementation).
+//! **reuses the shared talkrypt core** (no second-language reimplementation).
 //!
 //! The app talks to a local helper process over an owner-only IPC channel
 //! (Unix socket on macOS/Linux; an ACL'd Named Pipe on Windows — see
@@ -10,7 +10,7 @@
 //! same code the rest of talkrypt uses; the helper adds only IPC + custody.
 //!
 //! This resolves roadmap decision #1 (`docs/ROADMAP.md`) in favor of a single
-//! audited Rust core with thin shells — not a separate Go helper.
+//! shared Rust core with thin shells — not a separate Go helper.
 //!
 //! Like the rest of the project, the helper is **not certified or audited**
 //! (see the README); it is a clean implementation, nothing more.
