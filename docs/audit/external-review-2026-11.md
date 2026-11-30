@@ -25,6 +25,20 @@ path and several documents overreached the code. The honest-scope banner control
 | S-5 | Low | `desktop/src/main.rs app_data_dir` silently roots identity + chat under the temp directory when HOME/XDG/LOCALAPPDATA are unset. | **FIXED (de-silenced).** The fallback now prints a prominent stderr warning naming the temp path and the custody downgrade. A hard startup refusal would need a `Result` threaded through the egui init and is deferred. |
 | S-4 | Low | Android `usesCleartextTraffic="true"` is app-wide. | **FIXED.** Investigation showed the flag gates only Android's HTTP **client** stacks, and the app has **none**: the APK share is a raw `ServerSocket` (listening sockets are not gated) downloaded by the friend's browser; MQTT/mesh is `rumqttc` raw TCP in the Rust core; LAN transport hands `host:port` to the Rust FFI socket. So the flag was unnecessary. Replaced with `android:networkSecurityConfig="@xml/network_security_config"` whose `base-config` sets `cleartextTrafficPermitted="false"` — none of the real paths change, and any future accidental platform-HTTP cleartext is now blocked. **VERIFIED ON EMULATOR (QEMU, API 33, 2026-11-29):** APK built from this branch; baked manifest confirmed (`networkSecurityConfig` present, `usesCleartextTraffic` gone; the config resource decodes to `cleartextTrafficPermitted=false`); app installs, launches and runs with no crash / no SecurityException; the "Share app (P2P over Wi-Fi)" `ServerSocket` starts and serves `http://10.0.2.16:<port>/talkrypt.apk`, and the full APK was fetched back **byte-identical** (9,378,321 bytes, `Content-Type: application/vnd.android.package-archive`) under the deny policy — confirming the `ServerSocket` path is not gated and the mitigation does not break sharing. |
 
+## On-emulator (QEMU) validation of the fixed build — 2026-11-29
+
+Beyond S-4, the whole fix-branch APK was exercised on an API-33 emulator to confirm
+the C-1 (treekem), S-2 (seal) and C-5 (handshake) changes do not regress the live
+FFI engine:
+- App installs, launches, runs; PQ identity generated through the FFI
+  (`OS_KEYSTORE · ML-DSA-87`) — the Rust core with the fixed crypto loaded and ran.
+- **Host a chat** succeeded: a persistent `#general` was created with a SHA3-384
+  safety number and a valid `talkrypt://…` invite, "hosting" active, nearby
+  broadcast on — i.e. TreeKEM group-create **and the S-2 persistent-seal path** ran
+  with no panic / no FATAL / no SecurityException.
+- Host dialog shows `POSTURE: pq-pure` (matches the S-6/C-6 doc correction).
+This is emulator evidence, not a substitute for the independent review (G-10).
+
 ## Explicitly affirmed by the review (no action)
 
 The pairwise ratchet's trial-clone/commit-on-success and total skip cap; commit
