@@ -27,7 +27,7 @@ sha3 = "0.10"
 hkdf = "0.12"
 tiny-keccak = { version = "2", features = ["kmac"] }
 aes-gcm = "0.10"
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 ml-kem = { version = "0.2", features = ["deterministic"] }
 ml-dsa = "0.1"
 # support
@@ -92,7 +92,19 @@ opt-level = 3
 # documented (not silently ignored) in deny.toml. tor + nym feature only.
 # Rationale in third-party/libsqlite3-sys/TALKRYPT-PATCH.md.
 libsqlite3-sys = { path = "third-party/libsqlite3-sys" }
+# Vendored `ed25519-zebra` 5.0.0 with ONE loosened version bound: its
+# `curve25519-dalek = ">= 5.0, < 5.1"` becomes `< 5.2` so the 5.x subtree can resolve
+# to the PATCHED curve25519-dalek 5.1.0 (RUSTSEC-2026-0620, AVX-512 scalar-mult bug).
+# 5.1.0 is a semver-compatible minor, so ed25519-zebra builds unchanged. No source
+# edit. Rationale in third-party/ed25519-zebra/TALKRYPT-PATCH.md. tor + nym only.
+ed25519-zebra = { path = "third-party/ed25519-zebra" }
 rsa = { path = "third-party/rsa" }
+# Vendored `snow` 0.9.6 (Noise, pulled by nym-noise under the `nym` feature) with its
+# optional `curve25519-dalek` dependency bumped "4" -> "5" — the last crate pinning the
+# vulnerable curve25519-dalek 4.1.3 (RUSTSEC-2026-0620). snow's curve25519 surface is
+# two MontgomeryPoint calls that are source-compatible in 5.1.0; no code change. See
+# third-party/snow/TALKRYPT-PATCH.md. nym feature only.
+snow = { path = "third-party/snow" }
 # Source-patched `sqlx-sqlite` (force-unify sqlite linkage under the `nym`
 # feature): verbatim sqlx-sqlite 0.8.6 with its `libsqlite3-sys` requirement
 # widened to `>=0.30.1, <0.38.0` (the range upstream 0.9.0 already uses). nym-sdk
