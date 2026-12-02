@@ -38,7 +38,27 @@ fn app_data_dir() -> std::path::PathBuf {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
     };
-    base.unwrap_or_else(std::env::temp_dir).join("talkrypt")
+    // External review S-5 (2026-11): never fall back to the temp directory
+    // SILENTLY — rooting identities and chat history under a world-adjacent,
+    // reboot-cleared temp dir is a custody downgrade the user must see. If the
+    // platform's home/data variable is unset, name the refused expectation and the
+    // fallback path on stderr so it cannot pass unnoticed. (A hard refusal that
+    // aborts startup would need a Result threaded through the egui init; the loud
+    // warning removes the silence, which is the finding.)
+    match base {
+        Some(dir) => dir.join("talkrypt"),
+        None => {
+            let fallback = std::env::temp_dir().join("talkrypt");
+            eprintln!(
+                "talkrypt: WARNING — no home/data directory (HOME / XDG_DATA_HOME / \
+                 LOCALAPPDATA unset); storing identities and chat history under the \
+                 TEMP directory {}. This is NOT persistent custody and may be \
+                 world-readable. Set HOME (or the platform data dir) before use.",
+                fallback.display()
+            );
+            fallback
+        }
+    }
 }
 
 /// Persistent Tor state dir (consensus/descriptor cache + onion keys). Reusing it

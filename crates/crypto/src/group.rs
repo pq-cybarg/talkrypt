@@ -7,10 +7,14 @@
 //! members over the pairwise PQ Double Ratchet sessions the engine already
 //! maintains, so distribution inherits hybrid-PQ confidentiality.
 //!
-//! This is the sender-keys construction (as used by Signal groups), suitable
-//! for the Hub topology. Full RFC 9420 **MLS** with TreeKEM continuous group
-//! key agreement is the heavier alternative and remains future work; it would
-//! register as its own `tk.mls.*` suite behind the same engine seams.
+//! This is the sender-keys construction (as used by Signal groups). **It is NOT
+//! the live group path**: the engine's group cryptosystem is the custom TreeKEM
+//! in [`crate::treekem`] (host-only / epoch-fenced ML-DSA-87 commit
+//! authentication, per-message leaf signatures verified before AEAD), which
+//! `talkrypt-core` calls. This module is retained as an alternative sender-key
+//! construction and is not referenced by the engine; prefer `treekem` for group
+//! messaging. (The design note here predates the TreeKEM path — see
+//! `docs/audit/results.md`, external-review finding C-3/C-7.)
 
 use std::collections::BTreeMap;
 

@@ -76,18 +76,20 @@ The same disclaimer prints with `talkrypt version`. Use accordingly.
 
 | Role            | Algorithm                                          |
 |-----------------|----------------------------------------------------|
-| KEM (PQ)        | ML-KEM-1024 (FIPS 203) — primary                   |
-| KEM (classical) | X25519 — hybrid half, defense-in-depth only        |
+| KEM (PQ)        | ML-KEM-1024 (FIPS 203) — primary, the default          |
+| KEM (classical) | X25519 — optional hybrid half, defense-in-depth only   |
 | Signature/auth  | ML-DSA-87 (FIPS 204) — pure PQ, no EC              |
 | AEAD            | AES-256-GCM                                         |
-| Hash / KDF      | SHA3-384 / HKDF (or SHA-384 via `cnsa-sha2`)        |
+| KDF             | KMAC256 (default) / HKDF-HMAC-SHA384 via `cnsa-sha2` |
+| Hash            | SHA3-384 fingerprints (SHA-384 via `cnsa-sha2`)     |
 | Passphrase KDF  | Argon2id (persistent-key sealing)                  |
 
-The asymmetric ratchet step runs **both** an X25519 DH and an ML-KEM-1024
-encapsulation and KDF-combines them, so confidentiality holds if *either*
-primitive is unbroken — and harvest-now-decrypt-later is defeated by the PQ
-half. Per-message keys give **forward secrecy**; fresh ratchet steps give
-**post-compromise recovery**.
+By **default** the asymmetric ratchet step is PQ-pure: an ML-KEM-1024
+encapsulation feeding the KDF. When the **hybrid** posture is selected, the step
+*also* runs an X25519 DH and KDF-combines the two shared secrets, so
+confidentiality then holds if *either* primitive is unbroken; either way the PQ
+half defeats harvest-now-decrypt-later. Per-message keys give **forward
+secrecy**; fresh ratchet steps give **post-compromise recovery**.
 
 ### Elliptic curve is never load-bearing
 

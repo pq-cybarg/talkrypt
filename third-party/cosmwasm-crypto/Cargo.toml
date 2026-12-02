@@ -92,8 +92,11 @@ version = "0.4.2"
 [dependencies.cosmwasm-core]
 version = "=2.3.3"
 
+# TALKRYPT PATCH: curve25519-dalek 4.1.3 -> 5 so the resolved graph uses the PATCHED
+# 5.1.0 (RUSTSEC-2026-0620). cosmwasm-crypto's source does not call curve25519-dalek
+# directly (ed25519 goes through ed25519-zebra), so this is a pure version bump.
 [dependencies.curve25519-dalek]
-version = "4.1.3"
+version = "5"
 
 [dependencies.digest]
 version = "0.10"

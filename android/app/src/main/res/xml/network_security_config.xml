@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  External review S-4 (2026-11): deny cleartext HTTP by default instead of the
+  former app-wide `usesCleartextTraffic="true"`.
+
+  This flag only governs Android's HTTP CLIENT stacks (HttpURLConnection / OkHttp /
+  Cronet). talkrypt has no HTTP client: the in-person APK share is a raw
+  ServerSocket (a listening socket, which this policy does not gate) downloaded by
+  the friend's own browser; MQTT/mesh is `rumqttc` on tokio in the Rust core (raw
+  TCP, not gated); and the LAN transport hands a host:port to the Rust FFI socket
+  (also raw TCP). So denying cleartext here changes none of those paths — it only
+  blocks any FUTURE accidental cleartext from a platform HTTP client, which was the
+  finding. Message content is end-to-end ciphertext on every bearer regardless.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

@@ -4,14 +4,17 @@
 //!   * KEM:        ML-KEM-1024 (FIPS 203) + X25519, combined as a hybrid
 //!   * Signature:  ML-DSA-87 (FIPS 204)
 //!   * AEAD:       AES-256-GCM
-//!   * Hash/KDF:   SHA-384 / HKDF-SHA384
+//!   * KDF:        KMAC256 by default; HKDF-HMAC-SHA384 under `cnsa-sha2`
+//!   * Hash:       SHA3-384 fingerprints by default; SHA-384 under `cnsa-sha2`
 //!
-//! Forward secrecy and post-compromise recovery come from a Double Ratchet
-//! whose asymmetric step is the hybrid KEM (see `ratchet`, `hybrid`).
+//! Forward secrecy and post-compromise recovery come from a Double Ratchet whose
+//! asymmetric step is ML-KEM-1024 by default (PQ-pure) and the hybrid KEM when the
+//! hybrid posture is selected (see `ratchet`, `hybrid`, `kdf`).
 //!
 //! **Honesty:** these are the CNSA 2.0 *algorithms*; this crate is not a
-//! FIPS-validated module. With the workspace `fips` feature (planned) the same
-//! APIs route through a validated backend.
+//! FIPS-validated module. The workspace `fips` feature routes the inner AEAD
+//! through the vendor-validated aws-lc-rs backend (backend validation only — the
+//! app itself is still not validated).
 
 pub mod account;
 pub mod aead;

@@ -153,7 +153,14 @@ impl RatchetSecret {
         let (kem_dk, kem_ek) = MlKem1024::generate(&mut rng);
         let (x, x_pub, pad) = match profile.posture {
             KemPosture::Hybrid => {
-                let x = XStaticSecret::random_from_rng(rng);
+                // x25519-dalek 3.0's `random_from_rng` binds its own rand_core 0.9
+                // `CryptoRng`; rather than couple `SecureRng` to that version, draw 32
+                // health-gated bytes and build the secret from them (same construction
+                // the restore path below uses). `fill_secure` enforces the SP 800-90B
+                // startup entropy check, preserving the keygen health gate (F-4).
+                let mut x_bytes = [0u8; 32];
+                crate::rng::fill_secure(&mut x_bytes);
+                let x = XStaticSecret::from(x_bytes);
                 let xp = XPublicKey::from(&x).to_bytes();
                 (Some(x), Some(xp), None)
             }

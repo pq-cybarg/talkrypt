@@ -1697,8 +1697,14 @@ impl TreeKemGroup {
     /// for the legacy format and tests, never on a trust boundary. Prefer
     /// [`decrypt_verified`].
     ///
+    /// External review C-3 (2026-11): this is `pub(crate)`, not `pub`, so no
+    /// out-of-crate caller can route network bytes through the unsigned path and
+    /// lose the signature-before-decrypt property. The engine only ever calls
+    /// [`decrypt_verified`]; this is reachable only by in-crate tests.
+    ///
     /// [`decrypt_verified`]: TreeKemGroup::decrypt_verified
-    pub fn decrypt(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    pub(crate) fn decrypt(&mut self, message: &[u8]) -> Result<Vec<u8>> {
         let mut r = talkrypt_wire::Reader::new(message);
         let version = r.get_u8()?;
         if version != GROUP_MSG_V1 {
@@ -1726,28 +1732,52 @@ impl TreeKemGroup {
             skipped: BTreeMap::new(),
         });
 
-        if let Some(seed) = recv.skipped.remove(&n) {
+        // External review C-1/C-2 (2026-11): mirror the pairwise `Session::decrypt`
+        // discipline. All receive-chain mutation runs on a TRIAL CLONE and is
+        // committed back only after `aead_open` succeeds, and the skip budget is
+        // capped on the TOTAL cached map, not just the per-frame gap. Without this,
+        // an authenticated leaf-key holder could send signed in-epoch frames whose
+        // final AEAD fails (or whose gaps are simply never filled) and leave every
+        // other member's `skipped` map growing without bound, and could erase a
+        // peer's one cached out-of-order seed by racing the remove. The per-leaf
+        // ML-DSA check in `decrypt_verified` still gates reaching here (an outsider
+        // cannot), so this is a member-availability / retained-key-material
+        // hardening, not a confidentiality fix — but the cap and the commit-on-
+        // success are exactly the invariants the pairwise ratchet already holds.
+        let mut trial = recv.clone();
+
+        // (a) A previously-skipped key for this exact index? Open on the trial,
+        //     and only drop the cached seed if the AEAD actually opens.
+        if let Some(seed) = trial.skipped.get(&n).copied() {
             let seed = Zeroizing::new(seed);
             let (key, nonce) = kdf_mk(&seed); // key: Zeroizing
-            return aead_open(&key, &nonce, ct, &aad);
+            let pt = aead_open(&key, &nonce, ct, &aad)?; // bails without mutating `recv`
+            trial.skipped.remove(&n);
+            *recv = trial;
+            return Ok(pt);
         }
-        if n < recv.n {
+        if n < trial.n {
             return Err(CryptoError::DecryptionFailed);
         }
-        if (n - recv.n) as usize > MAX_SKIP {
+        // Total cap: the already-cached skips PLUS this frame's gap must stay within
+        // MAX_SKIP. This is the bound the pairwise `skip_recv` enforces and the one
+        // the group path was missing.
+        let gap = (n - trial.n) as usize;
+        if trial.skipped.len() + gap > MAX_SKIP {
             return Err(CryptoError::TooManySkipped(MAX_SKIP));
         }
-        while recv.n < n {
-            let (nx, seed) = kdf_ck(&recv.chain); // both Zeroizing
-            recv.skipped.insert(recv.n, *seed);
-            recv.chain = *nx;
-            recv.n += 1;
+        while trial.n < n {
+            let (nx, seed) = kdf_ck(&trial.chain); // both Zeroizing
+            trial.skipped.insert(trial.n, *seed);
+            trial.chain = *nx;
+            trial.n += 1;
         }
-        let (nx, mk_seed) = kdf_ck(&recv.chain);
+        let (nx, mk_seed) = kdf_ck(&trial.chain);
         let (key, nonce) = kdf_mk(&mk_seed); // key: Zeroizing
-        let pt = aead_open(&key, &nonce, ct, &aad)?;
-        recv.chain = *nx;
-        recv.n += 1;
+        let pt = aead_open(&key, &nonce, ct, &aad)?; // on failure, `recv` is untouched
+        trial.chain = *nx;
+        trial.n += 1;
+        *recv = trial;
         Ok(pt)
     }
 }
@@ -2406,6 +2436,77 @@ mod tests {
         let l2 = c.encrypt_signed(&vec![b'x'; 200]).unwrap();
         assert_ne!(s2.len(), l2.len(), "unpadded lengths leak the plaintext size");
         assert_eq!(d.decrypt_verified(&s2).unwrap(), b"hi");
+    }
+
+    /// External review C-1 (2026-11): the group receive path must cap the TOTAL
+    /// cached skip map, not just the per-frame gap, and must not grow a peer's
+    /// receive state unboundedly. An authenticated leaf-key holder sends in-epoch
+    /// signed frames with large gaps; once the cached skips plus the next gap would
+    /// exceed MAX_SKIP, the frame is rejected and the cached map is left unchanged.
+    #[test]
+    fn group_recv_caps_total_skip_not_just_gap() {
+        let mut a = TreeKemGroup::create();
+        let mut b = add_member(&mut a, &mut []);
+        let a_leaf = a.my_leaf();
+
+        // `a` produces a run of signed frames; we deliver them to `b` out of order
+        // to open gaps, exactly as a malicious sender choosing message numbers would.
+        let frames: Vec<Vec<u8>> = (0..(MAX_SKIP as u32 + 400))
+            .map(|_| a.encrypt_signed(b"x").unwrap())
+            .collect();
+
+        // Deliver index 0 (chain now at n=1).
+        assert_eq!(b.decrypt_verified(&frames[0]).unwrap(), b"x");
+        // Deliver index 600: gap 599 <= MAX_SKIP -> accepted, caches ~599 seeds.
+        assert_eq!(b.decrypt_verified(&frames[600]).unwrap(), b"x");
+        let cached = b.recvs.get(&a_leaf).unwrap().skipped.len();
+        assert_eq!(cached, 599, "gap seeds are cached");
+
+        // Deliver index 1300: gap 699, but cached(599) + 699 = 1298 > MAX_SKIP.
+        // Pre-fix this passed the per-gap check and grew the map past MAX_SKIP;
+        // post-fix it is rejected on the TOTAL budget and the map is untouched.
+        let r = b.decrypt_verified(&frames[1300]);
+        assert!(
+            matches!(r, Err(CryptoError::TooManySkipped(_))),
+            "total skip budget must reject the frame, got {r:?}"
+        );
+        assert_eq!(
+            b.recvs.get(&a_leaf).unwrap().skipped.len(),
+            cached,
+            "a rejected frame must not grow the cached skip map"
+        );
+        // The receiver chain cursor is also unchanged (commit-on-success).
+        assert_eq!(b.recvs.get(&a_leaf).unwrap().n, 601);
+    }
+
+    /// External review C-1/C-2 (2026-11): out-of-order delivery still works (the
+    /// trial-clone commit did not break caching), a successfully-opened cached seed
+    /// is consumed (replay fails), and a decode/AEAD failure never advances or
+    /// drains the receive state.
+    #[test]
+    fn group_recv_out_of_order_then_replay_and_bad_frame() {
+        let mut a = TreeKemGroup::create();
+        let mut b = add_member(&mut a, &mut []);
+        let a_leaf = a.my_leaf();
+        let f: Vec<Vec<u8>> = (0..5).map(|_| a.encrypt_signed(b"m").unwrap()).collect();
+
+        // Deliver 0, then 3 (caches seeds for 1,2), then 1 and 2 from the cache.
+        assert_eq!(b.decrypt_verified(&f[0]).unwrap(), b"m");
+        assert_eq!(b.decrypt_verified(&f[3]).unwrap(), b"m");
+        assert_eq!(b.recvs.get(&a_leaf).unwrap().skipped.len(), 2);
+        assert_eq!(b.decrypt_verified(&f[1]).unwrap(), b"m");
+        assert_eq!(b.decrypt_verified(&f[2]).unwrap(), b"m");
+        assert_eq!(b.recvs.get(&a_leaf).unwrap().skipped.len(), 0, "cache drained");
+
+        // Replaying an already-consumed cached index fails (seed removed on success).
+        assert!(b.decrypt_verified(&f[1]).is_err(), "replay of consumed index rejected");
+
+        // A garbage/short frame leaves the receive state exactly where it was.
+        let before_n = b.recvs.get(&a_leaf).unwrap().n;
+        assert!(b.decrypt_verified(&[0xADu8; 8]).is_err());
+        assert_eq!(b.recvs.get(&a_leaf).unwrap().n, before_n, "bad frame does not advance state");
+        // And the next in-order frame still opens.
+        assert_eq!(b.decrypt_verified(&f[4]).unwrap(), b"m");
     }
 
     /// A v2 receiver rejects a v1 (unsigned) message on the trust boundary.

@@ -131,21 +131,27 @@ fn default_kdf() -> Kdf {
 }
 
 /// Derive a 32-byte key from `passphrase` under `salt` using `kdf`.
-fn derive_pw_key(passphrase: &[u8], salt: &[u8], kdf: Kdf) -> [u8; KEK_LEN] {
+fn derive_pw_key(passphrase: &[u8], salt: &[u8], kdf: Kdf) -> Result<[u8; KEK_LEN]> {
     let mut out = [0u8; KEK_LEN];
     match kdf {
         Kdf::Argon2id { m, t, p } => {
             use argon2::{Algorithm, Argon2, Params, Version};
-            let params = Params::new(m, t, p, Some(KEK_LEN)).expect("valid argon2 params");
+            // External review S-2/C-4 (2026-11): the (m,t,p) here may come straight
+            // from an attacker-controlled sealed-blob header (see `read_kdf`). A bad
+            // triple must be a typed `CoreError::Seal`, never a panic — the old
+            // `expect` let a hostile local file abort the process. `read_kdf` also
+            // bounds the values so this cannot be driven to a huge allocation.
+            let params = Params::new(m, t, p, Some(KEK_LEN))
+                .map_err(|_| CoreError::Seal("invalid argon2 parameters"))?;
             Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
                 .hash_password_into(passphrase, salt, &mut out)
-                .expect("argon2id derivation");
+                .map_err(|_| CoreError::Seal("argon2id derivation failed"))?;
         }
         Kdf::Pbkdf2 { iter } => {
             pbkdf2::pbkdf2_hmac::<sha2::Sha384>(passphrase, salt, iter, &mut out);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Serialize a KDF descriptor into the header (written iff FLAG_KDF). Mirrored by
@@ -165,10 +171,33 @@ fn write_kdf(w: &mut Writer, kdf: Kdf) {
     }
 }
 
+// External review S-2/C-4 (2026-11): a sealed-blob header is attacker-controlled
+// input. Bound the KDF cost parameters at PARSE time so a hostile file cannot drive
+// `derive_pw_key` to a multi-gigabyte Argon2 arena (m is in KiB, so an unbounded u32
+// is up to 4 TiB) or a multi-minute PBKDF2 stall. The ceilings sit comfortably above
+// every shipped preset — desktop Argon2id is 256 MiB / 3 passes / 1 lane
+// (`Kdf::desktop`), PBKDF2 is 600 000 iterations — so no legitimate blob is rejected.
+const MAX_ARGON2_M_KIB: u32 = 1_048_576; // 1 GiB arena ceiling
+const MAX_ARGON2_T: u32 = 16; // passes
+const MAX_ARGON2_P: u32 = 16; // lanes
+const MAX_PBKDF2_ITER: u32 = 10_000_000;
+
 fn read_kdf(r: &mut Reader) -> Result<Kdf> {
     match r.get_u8()? {
-        0 => Ok(Kdf::Argon2id { m: r.get_u32()?, t: r.get_u32()?, p: r.get_u32()? }),
-        1 => Ok(Kdf::Pbkdf2 { iter: r.get_u32()? }),
+        0 => {
+            let (m, t, p) = (r.get_u32()?, r.get_u32()?, r.get_u32()?);
+            if m > MAX_ARGON2_M_KIB || t > MAX_ARGON2_T || p > MAX_ARGON2_P {
+                return Err(CoreError::Seal("argon2 parameters out of bounds"));
+            }
+            Ok(Kdf::Argon2id { m, t, p })
+        }
+        1 => {
+            let iter = r.get_u32()?;
+            if iter > MAX_PBKDF2_ITER {
+                return Err(CoreError::Seal("pbkdf2 iteration count out of bounds"));
+            }
+            Ok(Kdf::Pbkdf2 { iter })
+        }
         _ => Err(CoreError::Seal("unknown seal KDF id")),
     }
 }
@@ -352,7 +381,7 @@ pub fn seal(plaintext: &[u8], opts: SealOptions) -> Result<Vec<u8>> {
     let mut pw_key = Zeroizing::new([0u8; KEK_LEN]);
     if let Some(pw) = opts.passphrase {
         rand::rngs::OsRng.fill_bytes(&mut salt);
-        *pw_key = derive_pw_key(pw, &salt, kdf);
+        *pw_key = derive_pw_key(pw, &salt, kdf)?;
     }
 
     let mut nonce = [0u8; NONCE_LEN];
@@ -447,7 +476,7 @@ pub fn unseal(
     }
     let mut pw_key = Zeroizing::new([0u8; KEK_LEN]);
     if has_pw {
-        *pw_key = derive_pw_key(passphrase.expect("checked above"), &salt, effective_kdf);
+        *pw_key = derive_pw_key(passphrase.expect("checked above"), &salt, effective_kdf)?;
     }
 
     // The AAD must be the exact header bytes the sealer bound (rebuilt from the
@@ -575,6 +604,32 @@ mod tests {
     }
 
     const SEED: &[u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20";
+
+    /// External review S-2/C-4: a hostile sealed-blob KDF descriptor must produce a
+    /// typed error, never a panic or an unbounded allocation. `read_kdf` rejects a
+    /// cost parameter above its ceiling, and `derive_pw_key` returns `Err` on an
+    /// Argon2 triple the library rejects (e.g. p=0) instead of the old `expect`.
+    #[test]
+    fn hostile_kdf_params_error_not_panic() {
+        // Over-ceiling Argon2 memory is rejected at parse (a 4 TiB arena request).
+        let mut w = Writer::new();
+        write_kdf(&mut w, Kdf::Argon2id { m: u32::MAX, t: 2, p: 1 });
+        let b = w.into_vec();
+        assert!(matches!(read_kdf(&mut Reader::new(&b)), Err(CoreError::Seal(_))));
+
+        // Over-ceiling PBKDF2 iterations rejected at parse.
+        let mut w2 = Writer::new();
+        write_kdf(&mut w2, Kdf::Pbkdf2 { iter: u32::MAX });
+        let b2 = w2.into_vec();
+        assert!(matches!(read_kdf(&mut Reader::new(&b2)), Err(CoreError::Seal(_))));
+
+        // An in-ceiling but Argon2-invalid triple (p=0) returns Err, not a panic.
+        let r = derive_pw_key(b"pw", &[0u8; 16], Kdf::Argon2id { m: 16_384, t: 2, p: 0 });
+        assert!(matches!(r, Err(CoreError::Seal(_))), "invalid argon2 params must error");
+
+        // A valid triple still derives.
+        assert!(derive_pw_key(b"pw", &[0u8; 16], Kdf::Argon2id { m: 16_384, t: 2, p: 1 }).is_ok());
+    }
 
     #[test]
     fn software_only_roundtrip() {
@@ -936,7 +991,12 @@ mod proofs {
     /// the Argon2id and PBKDF2 variants.
     #[kani::proof]
     fn write_then_read_kdf_roundtrips() {
+        // `write_kdf` is only ever called with in-bounds presets; `read_kdf` now
+        // rejects out-of-bounds cost parameters (external review S-2/C-4), so the
+        // round-trip holds for any IN-BOUNDS descriptor. Out-of-bounds rejection is
+        // proven separately below.
         let (m, t, p): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
+        kani::assume(m <= MAX_ARGON2_M_KIB && t <= MAX_ARGON2_T && p <= MAX_ARGON2_P);
         let a = Kdf::Argon2id { m, t, p };
         let mut wa = Writer::new();
         write_kdf(&mut wa, a);
@@ -945,11 +1005,26 @@ mod proofs {
         assert!(matches!(read_kdf(&mut ra), Ok(k) if k == a));
 
         let iter: u32 = kani::any();
+        kani::assume(iter <= MAX_PBKDF2_ITER);
         let b = Kdf::Pbkdf2 { iter };
         let mut wb = Writer::new();
         write_kdf(&mut wb, b);
         let bb = wb.into_vec();
         let mut rb = Reader::new(&bb);
         assert!(matches!(read_kdf(&mut rb), Ok(k) if k == b));
+    }
+
+    /// External review S-2/C-4: `read_kdf` REJECTS a cost parameter above its
+    /// ceiling (an attacker-controlled sealed-blob header cannot force a huge
+    /// Argon2 arena or PBKDF2 stall), rather than passing it to `derive_pw_key`.
+    #[kani::proof]
+    fn read_kdf_rejects_out_of_bounds_cost() {
+        let (m, t, p): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
+        kani::assume(m > MAX_ARGON2_M_KIB || t > MAX_ARGON2_T || p > MAX_ARGON2_P);
+        let mut w = Writer::new();
+        write_kdf(&mut w, Kdf::Argon2id { m, t, p });
+        let b = w.into_vec();
+        let mut r = Reader::new(&b);
+        assert!(read_kdf(&mut r).is_err());
     }
 }
