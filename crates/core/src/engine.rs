@@ -537,6 +537,31 @@ impl Frame {
     }
 }
 
+/// Fuzzing shim (AUD-FZ-1): exposes the crate-private `Frame` wire codec to the
+/// `fuzz/` package. The engine `Frame` decoder is attacker-reachable and runs
+/// BEFORE any signature/MAC/AEAD check (decode is pre-auth; the device signature,
+/// invite-MAC, host signature and BFT quorum are all verified later, in the
+/// handlers), so by CLAUDE.md it must have a fuzz target. Covers the topology-
+/// overhaul frames tags 20-23 (JoinRequest / CommitterHandoff / StandbyDesignation
+/// / PromotionVote) plus every other tag. Returns whether decode succeeded so the
+/// target can assert the round-trip; only compiled under the `fuzzing` feature,
+/// never in a shipped build.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_decode_frame(bytes: &[u8]) -> bool {
+    match Frame::decode(bytes) {
+        Some(frame) => {
+            // Any frame that decodes must re-encode and decode back identically:
+            // a decoder that accepts bytes it cannot reproduce is a wire-ambiguity
+            // bug (two distinct encodings for one value, or silent truncation).
+            let re = frame.encode();
+            let round = Frame::decode(&re).expect("re-decode of a freshly encoded frame must succeed");
+            assert_eq!(re, round.encode(), "Frame encode/decode must round-trip");
+            true
+        }
+        None => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // D1 store-and-forward body decoders (chunked out of `Frame::decode`).
 //

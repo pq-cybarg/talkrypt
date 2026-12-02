@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 talkrypt-wire = { path = "../crates/wire" }
-talkrypt-core = { path = "../crates/core" }
+talkrypt-core = { path = "../crates/core", features = ["fuzzing"] }
 # `fuzzing` exposes thin wrappers around the crate-private ratchet/beacon decoders.
 talkrypt-crypto = { path = "../crates/crypto", features = ["fuzzing"] }
 # Mesh/transport foreign-protocol decoders (Meshtastic/MQTT/Meshcore) parse
@@ -104,6 +104,12 @@ doc = false
 [[bin]]
 name = "mesh_parsers"
 path = "fuzz_targets/mesh_parsers.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "engine_frame"
+path = "fuzz_targets/engine_frame.rs"
 test = false
 doc = false
 

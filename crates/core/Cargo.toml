@@ -40,6 +40,11 @@ unicode-normalization = "0.1"
 # NEW seals. Callers may also pass an explicit platform preset per seal.
 default = []
 kdf-pbkdf2 = []
+# Exposes the crate-private wire decoders (the engine `Frame` codec, tags 0-23)
+# to the `fuzz/` package ONLY, so an attacker-reachable, pre-authentication parser
+# gets a libfuzzer target (CLAUDE.md: every attacker-reachable decoder gets one).
+# Never enabled in a shipped build — it only widens visibility for fuzzing.
+fuzzing = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
@@ -47,6 +52,10 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 # (`linkage_fv`): binds the Kani-proven flat grammar model to the literal
 # nested-heap decoders over arbitrary + structured-valid bytes.
 proptest.workspace = true
+# Used by the AUD-CT-1 dudect-style timing-leakage harness (`tests/ct_timing.rs`)
+# to exercise the exact constant-time comparison the invite-MAC admission check
+# relies on (engine.rs `handle_join_request`). Same vetted primitive, not a re-impl.
+subtle.workspace = true
 
 [lints.rust]
 # `cfg(kani)` is set by the Kani verifier (linkage/vouch/engine decoder proofs);
