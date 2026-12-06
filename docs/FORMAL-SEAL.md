@@ -26,6 +26,14 @@ ABI; `talkrypt-relsign selftest-kdf <preset>`):
 | mobile   | Argon2id 64 MiB / 3      | ~66 MB   | an iOS/Android app             |
 | desktop  | Argon2id 256 MiB / 3     | ~258 MB  | desktop / release keys ONLY    |
 
+**Relative strength (L6-05):** these presets trade memory-hardness for RAM budget and
+compliance — they are NOT equal-strength peers. For a **high-value or offline key**
+(e.g. a release signing key in the keyvault), use **`desktop`** (the strongest).
+`mobile`/`embedded` are weaker by design (less memory-hard), and `fips`/PBKDF2 is
+standards-driven and **not memory-hard at all** (far more GPU/ASIC-crackable per unit
+cost than Argon2id). Pick the weakest tier only when the platform's RAM budget forces
+it, not for a key whose compromise matters.
+
 So the app's at-rest seal defaults to the **legacy Argon2id 19 MiB** (mobile-safe), a
 mobile build may pass `Kdf::mobile()`/`Kdf::embedded()`, a FIPS/standards build selects
 PBKDF2 (`kdf-pbkdf2` feature, ~2 MB — also the memory-light mobile option), and the

@@ -113,5 +113,11 @@ path = "fuzz_targets/engine_frame.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "promote_consent"
+path = "fuzz_targets/promote_consent.rs"
+test = false
+doc = false
+
 [profile.release]
 debug = 1

@@ -72,7 +72,9 @@ fn parse_kdf(name: &str) -> seal::Kdf {
         "mobile" => seal::Kdf::mobile(),
         "embedded" => seal::Kdf::embedded(),
         "fips" => seal::Kdf::fips(),
-        _ => die("unknown --kdf (expected desktop | mobile | embedded | fips)"),
+        // L6-05: desktop is strongest/recommended for high-value offline keys;
+        // mobile/embedded/fips are memory-hardness downgrades (see FORMAL-SEAL.md).
+        _ => die("unknown --kdf (expected: desktop [strongest, recommended] | mobile | embedded [weakest] | fips [standards, not memory-hard])"),
     }
 }
 

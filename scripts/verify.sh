@@ -155,3 +155,9 @@ if [[ "$PASS" -eq 0 ]]; then
   exit 2
 fi
 echo "$(green "All artifacts verified") against both SHA-384 and SHA3-384$( [[ "$SIG_SEEN" -eq 1 ]] && printf ", plus every PQ co-signature present" )."
+# L5-02: the SBOM(s) and BUILD-PROVENANCE are ordinary entries in SHA384SUMS, so the
+# checks above already cover them — the signed manifest cryptographically binds the
+# dependency inventory and the build toolchain to these exact artifacts.
+if ls sbom.*.cdx.json >/dev/null 2>&1 || [[ -f BUILD-PROVENANCE ]]; then
+  echo "  (SBOM + BUILD-PROVENANCE are included in the signed manifest — the verified set states what is inside and which compiler built it.)"
+fi

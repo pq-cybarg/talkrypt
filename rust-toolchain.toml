@@ -1,0 +1,16 @@
+# Pinned Rust toolchain (L5-03, zero-trust SBOM: the compiler + std are the largest
+# piece of the TCB and must be an explicit, reproducible trust anchor — not an
+# implicit "whatever stable is installed"). `rust-version = "1.95"` in the workspace
+# is only a MSRV floor; this file pins the EXACT toolchain rustup installs, so two
+# builds of the same commit use the same rustc/LLVM/std. Clippy posture is
+# `clippy::all` (warnings do not fail CI), so bumping this pin cannot block a PR on
+# a new lint. Nightly-only steps (`cargo fuzz`, build-std) override this with an
+# explicit `+nightly-<date>` and are unaffected.
+#
+# NB: a Homebrew-installed `cargo` ignores this file (it is not the rustup proxy);
+# it governs rustup-proxied builds, including CI and any `rustup`-managed dev env.
+# Bump deliberately, record the change, and regenerate BUILD-PROVENANCE on release.
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy", "rust-src"]
+profile = "minimal"

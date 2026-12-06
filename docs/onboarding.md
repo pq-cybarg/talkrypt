@@ -16,6 +16,19 @@ hotspot) scans the QR or opens the URL in a browser, downloads `talkrypt.apk`,
 and installs it (they allow "install unknown apps" once). No store, no internet.
 Implementation: `android/.../ApkShareServer.kt`.
 
+> **⚠ Verify the app before installing — this transfer is NOT authenticated.**
+> The P2P share is a plain-HTTP download over the local network, so anyone on the
+> same Wi-Fi/hotspot (a rogue access point, an ARP-spoofing peer, or the hotspot
+> owner) can substitute a **trojaned APK** that you would then sideload with
+> "install unknown apps" enabled — the single highest-value attack during
+> onboarding. Treat P2P share as **trust-on-same-network only**. Before installing,
+> confirm the APK's **signing-certificate fingerprint** out of band (compare it
+> against the sender's, spoken aloud or over an existing trusted channel):
+> `apksigner verify --print-certs talkrypt.apk` (or `keytool -printcert -jarfile`).
+> The same rule applies to the portable binary below: verify its hash + the PQ
+> co-signature with `scripts/verify.sh` before running it (see `docs/PACKAGING.md`),
+> never run a binary handed to you without checking it.
+
 **Desktop / anything, portable binary.** The CLI is pure-Rust with no C deps, so
 it builds as a single fully-static binary you can hand to anyone:
 

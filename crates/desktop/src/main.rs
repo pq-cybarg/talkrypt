@@ -61,6 +61,21 @@ fn app_data_dir() -> std::path::PathBuf {
     }
 }
 
+/// L6-02: true when `app_data_dir` fell back to the temp directory (no HOME /
+/// XDG_DATA_HOME / LOCALAPPDATA). A desktop GUI launched from Finder / an app menu
+/// has NO attached stderr, so the S-5 stderr warning never reaches the user it
+/// affects; this drives a persistent in-window warning banner instead (see
+/// `App::update`). Mirrors the base-resolution in `app_data_dir`.
+fn storage_is_temp_fallback() -> bool {
+    if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA").is_none()
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").is_none()
+    } else {
+        std::env::var_os("XDG_DATA_HOME").is_none() && std::env::var_os("HOME").is_none()
+    }
+}
+
 /// Persistent Tor state dir (consensus/descriptor cache + onion keys). Reusing it
 /// across launches lets warm starts skip the directory bootstrap and keeps a
 /// stable `.onion`. Overridable via `TALKRYPT_TOR_STATE` (two instances on one
@@ -1750,6 +1765,28 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain(ctx);
+        // L6-02: if we fell back to the temp directory for storage, show a persistent,
+        // unmissable banner — the stderr warning is invisible to a GUI launch.
+        if storage_is_temp_fallback() {
+            egui::TopBottomPanel::top("storage_warn")
+                .frame(
+                    egui::Frame::default()
+                        .fill(egui::Color32::from_rgb(120, 25, 25))
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "⚠ No home directory set — identities & chat history are being stored \
+                             under the TEMP directory. This is NOT persistent custody and may be \
+                             world-readable. Set HOME (or the platform data dir) and restart.",
+                        )
+                        .small()
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                    );
+                });
+        }
         // While Tor's one-time bootstrap runs, keep repainting so the percent
         // animates (egui is otherwise event-driven).
         if self.tor_progress.is_some() {

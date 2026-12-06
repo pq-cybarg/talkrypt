@@ -224,6 +224,13 @@ impl Transport for MultiTransport {
             .map(|l| l.transport.local_endpoint())
             .unwrap_or_default()
     }
+
+    /// Anonymizing only if EVERY leg is (and there is at least one): a multi-transport
+    /// that carries any clearnet leg could still dial it, so it cannot satisfy
+    /// `require_anon` (L3-01). Conservative by construction.
+    fn is_anonymizing(&self) -> bool {
+        !self.legs.is_empty() && self.legs.iter().all(|l| l.transport.is_anonymizing())
+    }
 }
 
 #[cfg(test)]

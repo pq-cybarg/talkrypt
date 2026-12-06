@@ -20,8 +20,6 @@
 //! decided by the caller against a [`crate::suite::SuiteRegistry`]; this module
 //! exposes [`BeaconBody::fingerprint`] / [`BeaconBody::is_full`] for that.
 
-use rand::rngs::OsRng;
-use rand::RngCore;
 
 use crate::aead::{open as aead_open, seal as aead_seal};
 use crate::error::{CryptoError, Result};
@@ -130,8 +128,15 @@ pub fn beacon_key(root: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
 /// Wire: `nonce[12] ‖ aead_ct`. The relay stores this as opaque ciphertext.
 pub fn seal_broadcast(root: &[u8; KEY_LEN], body: &BeaconBody) -> Result<Vec<u8>> {
     let key = beacon_key(root);
+    // Random 96-bit nonce under the static per-chat beacon key. Drawn from the
+    // health-gated source (SP 800-90B startup check, F-4) — not raw OsRng (L1-02).
+    // AES-256-GCM in random-nonce mode is safe to ~2^32 seals per key (NIST
+    // SP 800-38D); presence beacons never approach that under one chat root, and a
+    // random nonce is preferred over a counter here because a counter would reuse a
+    // nonce after a restart that lost its state. A collision needs the same 96-bit
+    // draw (birthday ~2^48), well above the usage ceiling.
     let mut nonce = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+    crate::rng::fill_secure(&mut nonce);
     let ct = aead_seal(&key, &nonce, &body.encode(), BEACON_AAD)?;
     let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
     out.extend_from_slice(&nonce);

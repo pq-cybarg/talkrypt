@@ -447,6 +447,11 @@ impl Transport for ArtiTransport {
     fn local_endpoint(&self) -> Endpoint {
         self.onion_address().unwrap_or_default()
     }
+
+    /// Tor onion routing conceals the dialer's IP (L3-01 / F-25).
+    fn is_anonymizing(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

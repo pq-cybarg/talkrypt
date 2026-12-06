@@ -1054,6 +1054,12 @@ impl TalkryptClient {
     ) -> Result<Arc<Self>, FfiError> {
         let rt = rt();
         let desc = ChatDescriptor::from_uri(&uri).map_err(FfiError::from)?;
+        // L3-01 / F-25: this is a clearnet-only entry point; refuse a require_anon
+        // invite up front with the typed error (the Core::connect guard is the
+        // central backstop for every path, incl. desktop/TUI).
+        if desc.require_anon {
+            return Err(FfiError::RequiresAnonymizingTransport);
+        }
         let suite = SuiteRegistry::with_defaults()
             .get_by_scheme_hash(&desc.scheme_hash())
             .map_err(FfiError::from)?;
@@ -1149,6 +1155,11 @@ impl TalkryptClient {
     ) -> Result<Arc<Self>, FfiError> {
         let rt = rt();
         let desc = ChatDescriptor::from_uri(&uri).map_err(FfiError::from)?;
+        // L3-01 / F-25: clearnet-only entry point — refuse a require_anon invite up
+        // front (typed; the Core::connect guard is the central backstop).
+        if desc.require_anon {
+            return Err(FfiError::RequiresAnonymizingTransport);
+        }
         let suite = SuiteRegistry::with_defaults()
             .get_by_scheme_hash(&desc.scheme_hash())
             .map_err(FfiError::from)?;
@@ -1799,7 +1810,7 @@ impl TalkryptClient {
 
     /// Non-blocking poll for the next event; `None` if none pending.
     pub fn poll_event(&self) -> Option<FfiEvent> {
-        let mut rx = self.events.lock().unwrap();
+        let mut rx = self.events.lock().unwrap_or_else(|e| e.into_inner());
         rx.try_recv().ok().map(map_event)
     }
 
@@ -2071,7 +2082,7 @@ impl talkrypt_transport::LocalBeacon for FfiBeacon {
     }
     async fn scan(&self) -> talkrypt_transport::Result<talkrypt_transport::BeaconScan> {
         let (scan, tx) = talkrypt_transport::BeaconScan::channel();
-        *self.feed.lock().unwrap() = Some(tx);
+        *self.feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         Ok(scan)
     }
 }
@@ -2082,7 +2093,7 @@ impl FfiBeacon {
     /// (and an optional coarse source handle). talkrypt tries to decrypt it with the chat
     /// invite and, on success, emits `Event::BeaconSeen`. No-op before scanning has started.
     pub fn deliver_beacon(&self, blob: Vec<u8>, source: Option<String>) {
-        if let Some(tx) = self.feed.lock().unwrap().as_ref() {
+        if let Some(tx) = self.feed.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tx.send(talkrypt_transport::Seen { blob, source });
         }
     }
@@ -2125,7 +2136,7 @@ impl talkrypt_transport::mesh::MeshNode for FfiMeshNode {
     }
     async fn subscribe(&self) -> talkrypt_transport::Result<talkrypt_transport::mesh::MeshInbox> {
         let (inbox, tx) = talkrypt_transport::mesh::MeshInbox::channel();
-        *self.feed.lock().unwrap() = Some(tx);
+        *self.feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         Ok(inbox)
     }
 }
@@ -2139,7 +2150,7 @@ impl FfiMeshNode {
     /// frame through the self-authenticating path (surfacing `Event::Message`);
     /// non-talkrypt bytes are dropped. No-op before messaging has started.
     pub fn deliver_packet(&self, channel: u8, payload: Vec<u8>, from: Option<u32>) {
-        if let Some(tx) = self.feed.lock().unwrap().as_ref() {
+        if let Some(tx) = self.feed.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tx.send(talkrypt_transport::mesh::MeshPacket {
                 channel,
                 payload,
@@ -2853,6 +2864,30 @@ mod tests {
         assert!(matches!(err, FfiError::RequiresAnonymizingTransport));
     }
 
+    /// L3-01: the previously-unguarded clearnet entry points — `join_linked` and
+    /// `join_segment` — must ALSO refuse a require_anon invite (they built a plain
+    /// TcpTransport with no check, leaking the real IP). Now typed, fail-fast.
+    #[test]
+    fn l3_01_require_anon_refused_on_linked_and_segment_join() {
+        let uri = ChatDescriptor::new(
+            TopologyKind::P2P,
+            Persistence::Ephemeral,
+            "",
+            vec![],
+            "#anon",
+        )
+        .with_require_anon(true)
+        .to_uri();
+        let e1 = TalkryptClient::join_linked(uri.clone(), DeviceKey::generate(), String::new(), None)
+            .err()
+            .expect("join_linked must refuse an anon-required invite");
+        assert!(matches!(e1, FfiError::RequiresAnonymizingTransport));
+        let e2 = TalkryptClient::join_segment(uri, SegmentKey::generate(), String::new(), None)
+            .err()
+            .expect("join_segment must refuse an anon-required invite");
+        assert!(matches!(e2, FfiError::RequiresAnonymizingTransport));
+    }
+
     /// The FFI beacon bridge forwards advertise/stop to the host backend and feeds
     /// `deliver_beacon` pushes into the scan stream the core drives.
     #[tokio::test]
@@ -2861,11 +2896,11 @@ mod tests {
         struct Fake(std::sync::Arc<std::sync::Mutex<(Vec<Vec<u8>>, bool)>>);
         impl LocalBeaconBackend for Fake {
             fn advertise(&self, blob: Vec<u8>) -> Result<(), FfiError> {
-                self.0.lock().unwrap().0.push(blob);
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).0.push(blob);
                 Ok(())
             }
             fn stop(&self) -> Result<(), FfiError> {
-                self.0.lock().unwrap().1 = true;
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
                 Ok(())
             }
         }
@@ -2879,8 +2914,8 @@ mod tests {
             .await
             .unwrap();
         LocalBeacon::stop(&bridge).await.unwrap();
-        assert_eq!(state.lock().unwrap().0, vec![b"blob".to_vec()]);
-        assert!(state.lock().unwrap().1);
+        assert_eq!(state.lock().unwrap_or_else(|e| e.into_inner()).0, vec![b"blob".to_vec()]);
+        assert!(state.lock().unwrap_or_else(|e| e.into_inner()).1);
         // scan opens a channel; deliver_beacon (host radio callback) feeds it.
         let mut scan = LocalBeacon::scan(&bridge).await.unwrap();
         bridge.deliver_beacon(b"seen".to_vec(), Some("mac:1".into()));
@@ -2900,7 +2935,7 @@ mod tests {
                 233
             }
             fn send(&self, channel: u8, payload: Vec<u8>) -> Result<(), FfiError> {
-                self.0.lock().unwrap().push((channel, payload));
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).push((channel, payload));
                 Ok(())
             }
         }
@@ -2914,7 +2949,7 @@ mod tests {
         MeshNode::send(&bridge, 2, b"frag".to_vec().as_slice())
             .await
             .unwrap();
-        assert_eq!(sent.lock().unwrap().as_slice(), &[(2u8, b"frag".to_vec())]);
+        assert_eq!(sent.lock().unwrap_or_else(|e| e.into_inner()).as_slice(), &[(2u8, b"frag".to_vec())]);
         // subscribe opens the inbox; deliver_packet (host radio callback) feeds it.
         let mut inbox = MeshNode::subscribe(&bridge).await.unwrap();
         bridge.deliver_packet(2, b"inbound".to_vec(), Some(0xabcd));
