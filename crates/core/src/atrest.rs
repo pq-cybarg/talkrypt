@@ -27,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::error::{CoreError, Result};
@@ -103,9 +102,10 @@ impl SealedFileStore {
     }
 
     fn chat_hash(chat: &str) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(chat.as_bytes());
-        h.finalize().into()
+        // SHA3-384 (SHA2-384 under cnsa-sha2), truncated to 32 — the project hash,
+        // not raw SHA-256. A non-secret path-derivation fingerprint, moved onto the
+        // length-extension-resistant hash for uniformity with the rest of the stack.
+        talkrypt_crypto::hash::fingerprint::<32>(&[chat.as_bytes()])
     }
 
     fn chat_dir(&self, subdir: &str, chat_hash: &[u8; 32]) -> PathBuf {

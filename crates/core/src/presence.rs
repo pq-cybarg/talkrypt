@@ -7,7 +7,6 @@
 use crate::contacts::Presentation;
 use crate::error::{CoreError, Result};
 use crate::nametrust::NameTier;
-use sha2::{Digest, Sha256};
 use talkrypt_crypto::{IdentityChain, IdentityKeyPair};
 use talkrypt_wire::{Reader, Writer};
 
@@ -165,13 +164,15 @@ impl NamePresence {
     }
 }
 
-/// SHA-256(invite_token ‖ channel) — binds a `Linked` presence to THIS chat so it
-/// cannot be replayed into another chat to impersonate.
+/// Length-extension-resistant fingerprint (SHA3-384/SHA-384, truncated to 32 bytes)
+/// of `invite_token ‖ channel` — binds a `Linked` presence to THIS chat so it cannot
+/// be replayed into another chat to impersonate. SHA3-384 (not SHA-256) because this
+/// is an `H(secret ‖ message)` construction over the secret invite token: raw SHA-256
+/// is length-extendable, which would let an attacker who sees a context forge one for
+/// an EXTENDED channel without knowing the token. SHA3's sponge (and SHA-384's
+/// truncation) are immune.
 pub fn chat_context(invite_token: &[u8], channel: &str) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(invite_token);
-    h.update(channel.as_bytes());
-    h.finalize().into()
+    talkrypt_crypto::hash::fingerprint::<32>(&[invite_token, channel.as_bytes()])
 }
 
 /// The exact bytes the device key signs / a verifier reconstructs.
@@ -187,14 +188,7 @@ pub fn sign_input(seq: u64, label: &str, context: &[u8; 32]) -> Vec<u8> {
 /// stamped on outgoing messages when the on-message cadence mode is on. A viewer
 /// whose cached tag differs knows its name cache is stale and awaits a presence.
 pub fn name_tag(label: &str, context: &[u8; 32], seq: u64) -> [u8; 8] {
-    let mut h = Sha256::new();
-    h.update(context);
-    h.update(seq.to_be_bytes());
-    h.update(label.as_bytes());
-    let d = h.finalize();
-    let mut out = [0u8; 8];
-    out.copy_from_slice(&d[..8]);
-    out
+    talkrypt_crypto::hash::fingerprint::<8>(&[context, &seq.to_be_bytes(), label.as_bytes()])
 }
 
 /// Truncated SHA-256(len-prefixed label ‖ context) — the on-message name-id stamped
@@ -205,14 +199,11 @@ pub fn name_tag(label: &str, context: &[u8; 32], seq: u64) -> [u8; 8] {
 /// a periodic re-announce of the SAME label never reads as stale — staleness tracks a
 /// change of the label itself, not the announcement counter.
 pub fn name_id_tag(label: &str, context: &[u8; 32]) -> [u8; 8] {
-    let mut h = Sha256::new();
-    h.update((label.len() as u32).to_be_bytes());
-    h.update(label.as_bytes());
-    h.update(context);
-    let d = h.finalize();
-    let mut out = [0u8; 8];
-    out.copy_from_slice(&d[..8]);
-    out
+    talkrypt_crypto::hash::fingerprint::<8>(&[
+        &(label.len() as u32).to_be_bytes(),
+        label.as_bytes(),
+        context,
+    ])
 }
 
 /// A verified account-linked name.

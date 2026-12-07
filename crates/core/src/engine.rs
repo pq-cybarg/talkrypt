@@ -1309,10 +1309,10 @@ impl SeenSet {
 
 /// SHA-256 fingerprint of a (group) ciphertext, the gossip dedup key.
 pub(crate) fn gossip_id(ciphertext: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(ciphertext);
-    h.finalize().into()
+    // SHA3-384 (SHA2-384 under cnsa-sha2) truncated to 32 — the project hash, not raw
+    // SHA-256. Non-secret (a public ciphertext), so uniformity rather than a fix; the
+    // 32-byte width is kept because the DeliveryAck wire + SeenSet key on it.
+    talkrypt_crypto::hash::fingerprint::<32>(&[ciphertext])
 }
 
 /// The chat engine handle. Cheap to clone (shared inner state).
