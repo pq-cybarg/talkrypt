@@ -130,3 +130,30 @@ TOP SECRET, so there is no per-level crypto. What talkrypt adds is optional
   (a safety property); the feature gates *originating* one. `host
   --classification secret --caveat NOFORN --compartment SI` marks a channel;
   every build then shows `[SECRET//SI//NOFORN]` on those messages.
+
+## Prior-generation hash usage (SHA-256 / HMAC-SHA-256) — interop-only policy
+
+**Policy.** SHA-256 and HMAC/HKDF-SHA-256 are prior-generation and **not** CNSA 2.0
+(CNSA 2.0 requires **SHA-384**) and are not the modern NIST default for new designs.
+talkrypt therefore uses them **only where an external interface fixes the algorithm**
+and a newer hash cannot be negotiated — never on the live content path. Every
+content/context/fingerprint hash on the chat path is **SHA3-384** (default) or
+**SHA-384** under the `cnsa-sha2` feature (which should be enabled when operating in a
+CNSA 2.0 posture — it makes SHA-384 the required hash and HKDF-HMAC-SHA384 the KDF).
+
+**Complete inventory of remaining SHA-256 (each interop-mandated, isolated):**
+
+| Site | Why SHA-256 | Isolation |
+|------|-------------|-----------|
+| `crypto/src/mls/*` (HKDF-SHA-256) | RFC 9420 MLS base ciphersuite 1 fixes SHA-256; required to interop with other MLS implementations and to pass the official `mls-implementations` vectors. | A standalone conformance module; **not wired into the live engine**, which uses the custom TreeKEM (SHA3-384/KMAC256). Prefer an RFC 9420 SHA-384 ciphersuite where a peer supports one. |
+| `scripts/gen-sbom.sh` component hashes | The crates.io / `Cargo.lock` checksum format **is** SHA-256; the SBOM must match it to be diffable against the registry and RustSec. | A file-integrity digest (not a keyed MAC / not an `H(secret‖msg)` construction), so length extension is irrelevant; dictated by the external registry format. |
+| `crates/helper` OS-native wrappers (OAEP-SHA256, X963-KDF-SHA256) | The platform Secure Enclave / Keychain / CNG APIs fix these KDF/padding hashes; the OS, not talkrypt, chooses them. | At-rest key-wrap only, inside the OS custody boundary; OAEP and X9.63-KDF are not length-extendable. |
+
+**NOT in this list (not prior-gen):** `SlhDsaSha2-256s` in `relsign` is a FIPS 205
+SLH-DSA *parameter set name* (a PQ signature, CNSA-2.0-relevant), not an HMAC/SHA-256
+construction. The at-rest PBKDF2 option is PBKDF2-**HMAC-SHA384** (FIPS SP 800-132),
+not SHA-256.
+
+The content path's length-extension-sensitive `H(secret‖message)` construction
+(`presence::chat_context`) and all other internal fingerprints use the SHA3-384 /
+SHA-384 `hash::fingerprint` helper — both immune to length extension, unlike SHA-256.
