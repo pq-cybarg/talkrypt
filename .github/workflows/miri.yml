@@ -26,6 +26,10 @@ permissions:
 jobs:
   zeroize:
     runs-on: ubuntu-latest
+    # RUSTUP_TOOLCHAIN overrides the repo `rust-toolchain.toml` stable pin (L5-03):
+    # Miri requires nightly `-Z` flags, and the env var beats the toml file.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v6
       - name: Install nightly + Miri

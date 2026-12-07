@@ -1055,7 +1055,8 @@ mod proofs {
         kani::assume(m < MIN_ARGON2_M_KIB || t < MIN_ARGON2_T || p < MIN_ARGON2_P);
         let mut w = Writer::new();
         write_kdf(&mut w, Kdf::Argon2id { m, t, p });
-        let mut r = Reader::new(&w.into_vec());
+        let b = w.into_vec();
+        let mut r = Reader::new(&b);
         assert!(read_kdf(&mut r).is_err());
     }
 }
