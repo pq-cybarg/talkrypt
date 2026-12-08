@@ -1,5 +1,11 @@
 # Desktop packaging
 
+> For the full step-by-step release procedure — keygen, build, sign, verify,
+> deploy, package-manager delivery, and recovery (lost passphrase, duplicate key
+> identities, skipped cross-targets) — see the operator
+> [**release runbook**](RELEASE-RUNBOOK.md).
+
+
 talkrypt's desktop product is the **CLI** (`talkrypt`) and **TUI**
 (`talkrypt-tui`), with the key-custody **helper** (`talkrypt-helper`) alongside.
 The crypto is pure Rust (RustCrypto: ML-KEM-1024, ML-DSA-87, AES-256-GCM, SHA-3,
