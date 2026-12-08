@@ -1,0 +1,54 @@
+# External review — Onyx / Grok (2026-12-08)
+
+Independent read-only defensive review by a third party ("Onyx", via Grok) of
+`main` at the v1.0.0 prerelease tip. Reproduced findings register with talkrypt's
+own verification and disposition. The reviewer explicitly asked us to **verify then
+fix** H-1/M-1/L-1 (reasoned from code, not demonstrated).
+
+Honest-scope invariant stands: NOT certified / accredited / audited. This register
+tracks remediation; it is not an attestation.
+
+## Verification status (talkrypt)
+
+Verified against the actual code at this tip before remediation (not taken on faith):
+
+| ID | Sev | Title | Verified? | Disposition |
+|----|-----|-------|-----------|-------------|
+| **H-1** | High | TreeKEM Welcome unauthenticated; `join_with_welcome` never checks `commit_sig`, host/leaf-0 key taken from the Welcome with no external anchor | ✅ CONFIRMED (treekem.rs:1428-1473 calls `process_update_path` directly; sig check is only in `apply_commit_with`) | FIX — committer-sign the Welcome/GroupInfo + anchor the host leaf key (descriptor or pairwise handshake); verify in `join_with_welcome` |
+| **M-1** | Med | Handshake identity sig not bound to session key; KEM contribution rides the unsigned first ratchet header; no key confirmation | ⏳ to confirm (handshake.rs:94-219; test `tampered_root_breaks_session`) | FIX — mix transcript hash (+ in-handshake KEM) into root0; add key-confirmation MAC; update `Handshake.fst` |
+| **M-2** | Med | Responder handshakes run inline in accept loops, no timeout → pre-auth head-of-line DoS (F-26 fixed only dial side) | ⏳ to confirm (engine.rs:2053-2072; relay/registry/linking loops) | FIX — `tokio::time::timeout` + spawn-per-accept with a concurrency semaphore |
+| **M-3** | Med | `pending_commits` inserted before validation, unbounded (far-future epochs), same-epoch overwrite | ✅ CONFIRMED (engine.rs:5176-5190) | FIX — verify/decode before buffering; bound window + bytes/count; never overwrite with unverified |
+| **L-1** | Low | Channel password: no PAKE/key confirmation → offline guessing by an invite holder; Argon2 cost fixed below seal presets | ⏳ (descriptor.rs:62-70) | MITIGATE — raise/parameterize Argon2; key confirmation (M-1); document outsider-only resistance; PAKE = future |
+| **L-2** | Low | TreeKEM: no path-secret↔published-key check, no tree/parent hash, no confirmation tag, constant AEAD AAD | ✅ (no `tree_hash`/`parent_hash`/`confirmation` in treekem.rs) | FIX/HARDEN — derived-pub check, restrict pub_updates to path, per-epoch confirmation tag, bind group+epoch+node in AAD; or OpenMLS migration |
+| **L-3** | Low | `apply_commit_with` mutates state before the fallible `process_update_path` | ✅ (treekem.rs:1394-1424) | FIX — run on a clone, commit on success (as `Session::decrypt`) |
+| **L-4** | Low | 16 vendored `[patch.crates-io]` crates are invisible to RustSec | ✅ (ties to L5-01/trust-chain.md) | FIX — CI script auditing each vendored crate's upstream `name@version` vs RustSec + re-sync policy |
+| **L-5** | Low | Descriptor: version `u32→u16` truncation; invite-token length unchecked | ✅ CONFIRMED (descriptor.rs:364,382) | FIX — reject `version > u16::MAX` pre-cast; require `invite_token.len() == 32` |
+| **L-6** | Low | Pre-auth 16 MiB alloc per inbound frame before bytes arrive | ✅ (framing.rs:38-44) | FIX — small handshake-frame cap + incremental read (pairs with M-2) |
+| **L-7** | Info | Hybrid combiner: no contributory DH check; IKM doesn't bind pubkeys/ct (not X-Wing-style) | ✅ (hybrid.rs:303-346) | HARDEN — reject non-contributory DH; X-Wing-style combiner binding ct + both pubkeys |
+| **L-8** | Info | Ratchet trial-decrypt clones the whole ~1.6 KB-keyed skipped map each message | ✅ (ratchet.rs:109,219) | PERF — key by hash of ratchet public; snapshot mutated fields only |
+| **D-1** | Doc | "one-time invite token" is reused as chat-wide `root0` seed | ✅ | FIX docs or implement consumption/rotation (ties H-1/M-1/L-1) |
+| **D-2** | Doc | "handshake fails closed" on root mismatch — actually succeeds, fails at first decrypt | ✅ (ties M-1) | FIX docs (or make it true via M-1) |
+| **D-3** | Doc | `Handshake.fst` models PSK+KEM-bound root; Rust binds KEM later | ✅ | FIX — state the model/impl gap in `fv-gap.md` |
+| **D-4** | Doc | README "not formally verified … a single Kani proof" vs `formal/README` "11 F* + 3 EasyCrypt" | ✅ | RECONCILE — "machine-checked proofs of hand-written models, not of the Rust" |
+| **D-5** | Doc | KDF "known-answer lock" asserts only output lengths | ✅ (kdf.rs:134-144) | FIX — pin actual bytes (as hybrid KATs do) |
+| **D-6** | Doc | No `LICENSE` file at repo root despite Apache-2.0 claim | ✅ | FIX — add `LICENSE` (Apache-2.0) + `NOTICE` |
+| **D-7** | Doc | CLAUDE.md lists 3 vendored crates; `third-party/` has 16 | ✅ | FIX — update CLAUDE.md |
+| **D-8** | Doc | Tag `v1.0.0` vs release name "1.0.0rc.1a" | ✅ | FIX — use `v1.0.0-rc.1` for a prerelease |
+
+## Remediation tracks
+
+1. **Protocol (ship-blocking, needs TDD + formal-model updates):** H-1, M-1, L-1,
+   L-2. These change the Welcome/handshake/TreeKEM authentication story and must
+   update `Handshake.fst` / the EasyCrypt group-auth proofs and `fv-gap.md`.
+2. **Bounded hardening (clearly-correct, low-regression-risk):** M-2, M-3, L-3,
+   L-5, L-6, L-4, L-7, L-8.
+3. **Docs / honest-scope integrity:** D-1…D-8 (D-6 LICENSE and D-4 reconciliation
+   are integrity-critical given the binding honest-scope invariant).
+
+## Confirmed-OK (reviewer; retained for the record)
+
+Ratchet commits only on success + caps skips; per-message AEAD keys/nonces (no
+reuse path); length-prefixed domain-separated handshake transcript; F-17 commit
+signature + single-committer; tree-node decode bounds; S-2 seal AAD + KDF-cost
+bounds look complete; central `require_anon`; wire `Reader` bounds every length;
+descriptor rejects trailing bytes.
