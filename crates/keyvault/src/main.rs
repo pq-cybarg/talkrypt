@@ -140,12 +140,18 @@ fn main() {
             }
             let data = std::fs::read(&manifest).unwrap_or_else(|e| die(&format!("read {manifest}: {e}")));
 
-            let pw = tty::read_passphrase("Passphrase (not echoed): ").unwrap_or_else(|e| {
+            // Up to tty::MAX_PASSPHRASE_TRIES attempts: a fat-fingered passphrase
+            // should not abort a whole signed build. A wrong passphrase simply fails
+            // to unseal (reveals nothing); only a no-controlling-terminal error aborts.
+            let recovered = tty::unlock_with_retries("Passphrase (not echoed): ", |pw| {
+                seal::unseal(pw, &blob)
+            })
+            .unwrap_or_else(|e| {
                 die(&format!(
                     "no controlling terminal for passphrase entry ({e}) — run this in your OWN terminal"
                 ))
-            });
-            let recovered = seal::unseal(pw.as_bytes(), &blob).unwrap_or_else(|e| die(&e.to_string()));
+            })
+            .unwrap_or_else(|e| die(&e.to_string()));
             let sealed_algo = seal::read_public(&blob).map(|(a, _)| a).unwrap_or(algo);
 
             let sig = sign(sealed_algo, *recovered, &data);

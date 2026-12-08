@@ -57,11 +57,11 @@ fi
 
 # Use the rustup toolchain if present: Homebrew's rustc only ships the host arch's
 # std, so cross-target builds (x86_64-apple-darwin, the linux/windows targets) fail
-# with "can't find crate for core" under it. rustup's toolchain carries every
-# installed target's std; prepend its bin so `cargo`/`cross` resolve to it.
-if [[ -x "$HOME/.cargo/bin/cargo" ]]; then
-  export PATH="$HOME/.cargo/bin:$PATH"
-fi
+# with "can't find crate for core" under it. The guard prepends the active rustup
+# toolchain's REAL bin and pins $RUSTC/$CARGO, so cargo's by-name `rustc` lookup
+# can't fall through to a Homebrew rustc (prepending ~/.cargo/bin alone did not fix
+# that). No-op without rustup.
+. "$ROOT/scripts/lib/rust-toolchain-guard.sh"
 
 # LEGACY plaintext keys only: export the secrets to hash-dist.sh EXACTLY like a CI
 # secret. SEALED keys export NOTHING — the keyvault holds the passphrase + seed

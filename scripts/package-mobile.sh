@@ -18,6 +18,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+# Prefer the rustup toolchain's rustc/cargo over a Homebrew `rust` on PATH
+# (Homebrew rustc has only host-arch std -> cross-target E0463). No-op without rustup.
+. "$ROOT/scripts/lib/rust-toolchain-guard.sh"
+
 OUT="dist"; mkdir -p "$OUT"
 VERSION="$(grep -m1 '^version' crates/cli/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 touch "$OUT/SKIPPED.txt"
