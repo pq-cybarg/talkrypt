@@ -326,16 +326,42 @@ open -a Docker            # Docker Desktop, then: docker context use default
 docker info               # confirm the daemon is reachable before re-running
 ```
 
-**Apple-Silicon caveat.** Cross-building the **Linux** targets from an arm64 mac is
-finicky: the `cross` 0.2.5 images are amd64-only, so the amd64 Linux targets run
-under Docker's amd64 emulation (Rosetta/QEMU) — `package.sh` sets
-`DOCKER_DEFAULT_PLATFORM=linux/amd64` for those automatically — and emulated builds
-are slow and can hit toolchain-in-container snags. **The reliable way to produce
-Linux artifacts is a native Linux host or CI** (GitHub Actions ubuntu runners),
-which is also how the project builds and tests. If you don't need the Linux
-cross-targets from this host, the skip is harmless — the signed `dist/` is complete
-for the targets that did build, and `MANIFEST.txt` records exactly what was and
-wasn't included.
+**Apple-Silicon: do not try to cross-build Linux locally.** `cross` publishes
+**amd64-only** container images — *every* tag (`0.2.5`, `main`) lacks a
+`linux/arm64` variant, confirmed via `docker manifest inspect`. So on an arm64 mac
+`cross` can only run its images under amd64 emulation, which then fails inside the
+container (the pinned toolchain isn't on the emulated image's PATH: `cargo: not
+found`). There is **no reliable local path** on Apple Silicon. `package.sh` still
+sets `DOCKER_DEFAULT_PLATFORM=linux/amd64` so an amd64 *Linux* host (or an Intel
+mac) can use cross, but on arm64 the Linux targets will skip — and that skip is
+harmless: `MANIFEST.txt` records exactly what built.
+
+**Produce Linux artifacts on amd64 Linux / CI instead.** On an amd64 Linux runner
+the cross images run natively (binfmt/QEMU only to *run* foreign-arch test
+binaries, never to compile), so all gnu/musl/arm Linux targets build. Use the
+`release-linux` GitHub Actions workflow (`.github/workflows/release-linux.yml`):
+```sh
+gh workflow run release-linux -R pq-cybarg/talkrypt          # or it runs on a v* tag
+gh run download -R pq-cybarg/talkrypt -n talkrypt-linux-dist # fetch the Linux dist/
+```
+or run `bash scripts/package.sh` directly on any amd64 Linux box.
+
+### Multi-host release assembly
+
+A full signed release is assembled from per-host builds, because windowing/GL and
+platform packaging don't cross-compile:
+
+| Host | Produces | How |
+|------|----------|-----|
+| Apple-Silicon mac | macOS universal `.dmg`/`.tar.gz`, Windows `.zip` | `scripts/package.sh` locally (the toolchain guard makes these build) |
+| amd64 Linux / CI | Linux `.tar.gz` + `.deb` (all arches), Linux GUI | `release-linux` workflow, or `package.sh` on a Linux box |
+| Mobile host | Android `.apk` (+ iOS on a Mac w/ Xcode) | `package-mobile.sh` |
+
+Collect every host's artifacts into one `dist/` on the machine that holds the
+release keys, then run `scripts/release-build-sign.sh --skip-build` once over the
+combined `dist/` — `hash-dist.sh` re-hashes everything and the keyvault co-signs a
+single `SHA384SUMS` covering all platforms. The CI Linux artifacts are **unsigned**
+on their own; the signature is applied only in this final combine-and-sign step.
 
 ### The Homebrew-rust shadow (E0463 "can't find crate for `core`")
 

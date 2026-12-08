@@ -1,0 +1,70 @@
+# Build the Linux desktop release artifacts on a NATIVE amd64 Linux runner.
+#
+# Why this exists: `cross` publishes amd64-only container images, so on an
+# Apple-Silicon (arm64) mac every Linux target would need slow, flaky amd64
+# emulation. On an amd64 Linux runner the cross images run natively (binfmt/QEMU
+# only for running arm test binaries, not for compiling), so every gnu/musl/arm
+# Linux target builds cleanly. macOS/Windows artifacts are produced on their own
+# hosts (the mac builds its .dmg + the Windows .zip locally); this job owns Linux.
+#
+# Output: dist/ (.tar.gz + .deb for each Linux target, the Linux GUI, SHA384SUMS /
+# SHA3-384SUMS / MANIFEST.txt) uploaded as a workflow artifact. UNSIGNED here — the
+# PQ co-signature is applied when the per-host artifacts are combined and signed by
+# scripts/release-build-sign.sh on the machine holding the release keys (the repo
+# holds none). See docs/RELEASE-RUNBOOK.md.
+name: release-linux
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+on:
+  workflow_dispatch: {}
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-artifacts:
+    name: Linux desktop artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust (pinned by rust-toolchain.toml) + Linux targets
+        run: |
+          rustup show active-toolchain || rustup toolchain install stable --profile minimal
+          rustup target add \
+            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf \
+            x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+
+      - name: Enable binfmt/QEMU (for cross's foreign-arch targets)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Install cross
+        run: command -v cross >/dev/null || cargo install cross --locked
+
+      - name: Tools for the SBOM + dual hashing
+        run: sudo apt-get update && sudo apt-get install -y jq openssl
+
+      - name: Build Linux desktop packages
+        # package.sh builds every target whose toolchain is present and records the
+        # rest in dist/SKIPPED.txt; on this amd64 Linux host that is the full Linux
+        # set (macOS/Windows naturally skip here — they are built on their own hosts).
+        run: bash scripts/package.sh
+
+      - name: Show manifest
+        run: cat dist/MANIFEST.txt || true
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: talkrypt-linux-dist
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/SHA384SUMS
+            dist/SHA3-384SUMS
+            dist/MANIFEST.txt
+          if-no-files-found: error
