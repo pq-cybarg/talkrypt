@@ -87,12 +87,37 @@ build_target() {
   local builder="cargo"
   if [[ "$t" == *linux* && "${USE_CROSS:-auto}" != "no" ]] && command -v cross >/dev/null 2>&1; then
     builder="cross"
+    # `cross` needs a running container engine. If the daemon is unreachable, say
+    # so precisely (the usual cause on a dev box) instead of the vague "linker
+    # missing" — and don't even attempt the build, which would fail slowly.
+    if ! docker info >/dev/null 2>&1 && ! podman info >/dev/null 2>&1; then
+      SKIPPED+=("$t — 'cross' is installed but no running container engine (start Docker/colima/Podman, or set USE_CROSS=no to skip)")
+      return 1
+    fi
+  fi
+  # `cross` manages its OWN toolchain inside the container, so the rustup guard's
+  # host pins ($RUSTC/$CARGO at macOS paths, $RUSTUP_TOOLCHAIN) must NOT leak in —
+  # they make cross try to add a Linux toolchain on the host (or point at a missing
+  # binary). Clear them for the cross invocation only. On an arm host, amd64 Linux
+  # images need Docker's amd64 emulation (Rosetta/QEMU) selected explicitly.
+  local -a run=("$builder")
+  if [[ "$builder" == "cross" ]]; then
+    run=(env -u RUSTC -u CARGO -u RUSTUP_TOOLCHAIN)
+    local host_arch; host_arch="$(uname -m)"
+    if [[ "$host_arch" == "arm64" || "$host_arch" == "aarch64" ]] && [[ "$t" == x86_64-* ]]; then
+      run+=(DOCKER_DEFAULT_PLATFORM=linux/amd64)
+    fi
+    run+=(cross)
   fi
   echo "==> building binaries for $t (via $builder)"
   for entry in "${BINS[@]}"; do
     local crate="${entry#*:}"
-    if ! "$builder" build --release -p "$crate" --target "$t" >/dev/null 2>&1; then
-      SKIPPED+=("$t — '$crate' failed to build ($builder; cross linker/toolchain missing?)")
+    if ! "${run[@]}" build --release -p "$crate" --target "$t" >/dev/null 2>&1; then
+      if [[ "$builder" == "cross" ]]; then
+        SKIPPED+=("$t — '$crate' failed under cross (container engine up? try: cross build --release -p $crate --target $t)")
+      else
+        SKIPPED+=("$t — '$crate' failed to build (no cross-linker for this target on this host; install 'cross' + a container engine, or build on a native host)")
+      fi
       return 1
     fi
   done

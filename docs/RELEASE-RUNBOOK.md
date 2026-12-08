@@ -317,10 +317,25 @@ include them from a macOS/non-Linux host:
 cargo install cross
 rustup target add armv7-unknown-linux-musleabihf   # (and any other missing triple)
 ```
-Or build the Linux artifacts natively on a Linux host / in CI. If you don't need
-the Linux cross-targets from this host, the skip is harmless — the signed
-`dist/` is complete for the targets that did build, and `MANIFEST.txt` records
-exactly what was and wasn't included.
+`cross` also needs a **running container engine**. If it is installed but the
+daemon is down, `package.sh` now says so precisely (`'cross' is installed but no
+running container engine`) rather than the old vague "linker missing". Start one:
+```sh
+open -a Docker            # Docker Desktop, then: docker context use default
+# or:  colima start       # (if a colima VM is your engine; `colima delete` if it won't boot)
+docker info               # confirm the daemon is reachable before re-running
+```
+
+**Apple-Silicon caveat.** Cross-building the **Linux** targets from an arm64 mac is
+finicky: the `cross` 0.2.5 images are amd64-only, so the amd64 Linux targets run
+under Docker's amd64 emulation (Rosetta/QEMU) — `package.sh` sets
+`DOCKER_DEFAULT_PLATFORM=linux/amd64` for those automatically — and emulated builds
+are slow and can hit toolchain-in-container snags. **The reliable way to produce
+Linux artifacts is a native Linux host or CI** (GitHub Actions ubuntu runners),
+which is also how the project builds and tests. If you don't need the Linux
+cross-targets from this host, the skip is harmless — the signed `dist/` is complete
+for the targets that did build, and `MANIFEST.txt` records exactly what was and
+wasn't included.
 
 ### The Homebrew-rust shadow (E0463 "can't find crate for `core`")
 
