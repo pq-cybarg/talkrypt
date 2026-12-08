@@ -237,8 +237,10 @@ and `dist/` are intact — only the signature step stopped.** Re-sign the existi
 `dist/` with `--skip-build`; no rebuild is needed. Pick the matching case:
 
 ### Case A — you know the passphrase (most common: a typo)
-Check caps lock, keyboard layout, and a trailing space, then retry in your own
-terminal:
+The keyvault now gives you **up to 3 attempts** per prompt (it re-prompts on a
+wrong passphrase instead of aborting the build), so just retype it — watch for
+caps lock, keyboard layout, and a trailing space. If you still exhaust the
+attempts, re-run the sign-only step in your own terminal:
 ```sh
 ! bash scripts/release-build-sign.sh --skip-build
 ```
@@ -319,6 +321,31 @@ Or build the Linux artifacts natively on a Linux host / in CI. If you don't need
 the Linux cross-targets from this host, the skip is harmless — the signed
 `dist/` is complete for the targets that did build, and `MANIFEST.txt` records
 exactly what was and wasn't included.
+
+### The Homebrew-rust shadow (E0463 "can't find crate for `core`")
+
+If **native/adjacent** targets fail too — e.g. `x86_64-apple-darwin` or
+`x86_64-pc-windows-gnu` reported as "failed to build (cargo)" on an Apple-Silicon
+mac, with `rustc` complaining it "can't find crate for `core` … the `<triple>`
+target may not be installed" **even though `rustup target list --installed` shows
+it** — the cause is a **Homebrew `rust` ahead of rustup on PATH**. Homebrew's
+rustc ships only the host arch's std; because cargo shells out to `rustc` by name,
+a PATH lookup hits Homebrew's rustc, which has no cross-target std.
+
+The packagers now **auto-correct** this: `package.sh`, `package-mobile.sh`, and
+`release-build-sign.sh` source `scripts/lib/rust-toolchain-guard.sh`, which
+resolves the active rustup toolchain's real bin (honoring the `rust-toolchain.toml`
+pin) and pins `$RUSTC`/`$CARGO` to it — so cargo's by-name `rustc` can't fall
+through to Homebrew. (Prepending `~/.cargo/bin` alone did **not** fix this, because
+the rustup shim still dispatches to a cargo that does the PATH lookup.)
+
+If you hit E0463 in a bare `cargo` invocation outside those scripts, apply the
+same guard in your shell, or remove the Homebrew trap at the source:
+```sh
+. scripts/lib/rust-toolchain-guard.sh      # pins rustc/cargo to the rustup toolchain
+# or, permanently, drop the Homebrew rust that shadows rustup:
+brew uninstall rust        # rustup provides rustc/cargo with all target std
+```
 
 ---
 

@@ -55,24 +55,69 @@ pub fn read_passphrase(prompt: &str) -> std::io::Result<Zeroizing<String>> {
     Ok(line)
 }
 
+/// Number of interactive passphrase attempts before giving up. A mistyped
+/// passphrase should not abort a whole signed build on the first keystroke slip;
+/// retrying a few times at the terminal is a usability win with no security cost
+/// (a wrong passphrase simply fails to unseal — it reveals nothing).
+pub const MAX_PASSPHRASE_TRIES: u32 = 3;
+
 /// Read a passphrase twice and require the two to match (for key GENERATION, where a
-/// typo would lock the key forever). Fails closed on mismatch.
+/// typo would lock the key forever). Re-prompts up to [`MAX_PASSPHRASE_TRIES`] times
+/// on an empty entry or a mismatch; fails closed only after they are exhausted. A
+/// terminal-I/O error (no controlling terminal) is not retryable and propagates at once.
 pub fn read_new_passphrase() -> std::io::Result<Zeroizing<String>> {
-    let a = read_passphrase("New passphrase (not echoed): ")?;
-    if a.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "empty passphrase refused",
-        ));
-    }
-    let b = read_passphrase("Confirm passphrase: ")?;
-    if *a != *b {
+    for tries_left in (0..MAX_PASSPHRASE_TRIES).rev() {
+        let a = read_passphrase("New passphrase (not echoed): ")?;
+        if a.is_empty() {
+            if tries_left > 0 {
+                eprintln_tty(&format!("  empty passphrase refused — {tries_left} attempt(s) left"));
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty passphrase refused",
+            ));
+        }
+        let b = read_passphrase("Confirm passphrase: ")?;
+        if *a == *b {
+            return Ok(a);
+        }
+        if tries_left > 0 {
+            eprintln_tty(&format!("  passphrases did not match — {tries_left} attempt(s) left"));
+            continue;
+        }
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "passphrases did not match",
         ));
     }
-    Ok(a)
+    unreachable!("loop returns on the final iteration")
+}
+
+/// Prompt for a passphrase and hand it to `attempt` up to [`MAX_PASSPHRASE_TRIES`]
+/// times, re-prompting on a recoverable failure (e.g. a wrong passphrase on an
+/// unseal). Returns the first success, or the last error once attempts are
+/// exhausted. A terminal-I/O error (no controlling terminal) is not retryable and
+/// propagates immediately as the outer `Err`. Each passphrase lives in a
+/// `Zeroizing` buffer wiped before the next prompt.
+pub fn unlock_with_retries<T, E: std::fmt::Display>(
+    prompt: &str,
+    mut attempt: impl FnMut(&[u8]) -> Result<T, E>,
+) -> std::io::Result<Result<T, E>> {
+    let mut last_err: Option<E> = None;
+    for tries_left in (0..MAX_PASSPHRASE_TRIES).rev() {
+        let pw = read_passphrase(prompt)?;
+        match attempt(pw.as_bytes()) {
+            Ok(v) => return Ok(Ok(v)),
+            Err(e) => {
+                if tries_left > 0 {
+                    eprintln_tty(&format!("  {e} — {tries_left} attempt(s) left"));
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Ok(Err(last_err.expect("MAX_PASSPHRASE_TRIES >= 1 guarantees one attempt")))
 }
 
 /// Print a line to `/dev/tty` (the human's screen), NOT stdout. Used for the

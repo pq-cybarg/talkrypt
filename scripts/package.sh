@@ -24,6 +24,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# Ensure the rustup toolchain's rustc/cargo win over a Homebrew `rust` on PATH
+# (Homebrew rustc has only host-arch std -> cross-target E0463). Must run before
+# the first rustc/cargo call below (incl. the HOST detection). No-op without rustup.
+. "$ROOT/scripts/lib/rust-toolchain-guard.sh"
+
 # The CLI binary is `talkrypt`; the workspace also ships a TUI, a helper, and the
 # PQ release-signature tool (F-8) so downloaders can verify — and sign their own
 # copies — without a Rust toolchain.
