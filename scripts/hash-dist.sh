@@ -25,11 +25,43 @@ VERSION="$(grep -m1 '^version' crates/cli/Cargo.toml | sed -E 's/.*"([^"]+)".*/\
 GITREV="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-# Release artifact extensions (everything a user downloads). Excludes the sums,
-# manifest, verifier scripts, and the stage/ scratch dir.
+# L5-02 / L5-03: generate the release SBOM(s) and a BUILD-PROVENANCE record INTO dist/
+# BEFORE hashing, so both are covered by SHA384SUMS/SHA3-384SUMS and inherit the
+# PQ co-signature over SHA384SUMS. This binds the SBOM to the signed artifact: a
+# consumer who passes verify.sh has a cryptographically-bound inventory of what is
+# inside, and a record of exactly which compiler built it. Best-effort: skip with a
+# warning if the SBOM generator's prerequisites (jq) are missing, so a constrained
+# re-sign still succeeds.
+if command -v jq >/dev/null 2>&1; then
+  OUT="$OUT/sbom.default.cdx.json" bash scripts/gen-sbom.sh >/dev/null 2>&1 \
+    || echo "warn: default SBOM generation failed (continuing)" >&2
+  OUT="$OUT/sbom.tor-nym.cdx.json" bash scripts/gen-sbom.sh tor,nym >/dev/null 2>&1 \
+    || echo "warn: tor,nym SBOM generation failed (continuing)" >&2
+else
+  echo "warn: jq not found — SBOM not generated (install jq for a signed SBOM)" >&2
+fi
+# BUILD-PROVENANCE: the toolchain + host that produced this release, so the signed
+# manifest records which compiler/std built the binaries (zero-trust: the compiler is
+# part of the TCB — see docs/compliance/trust-chain.md).
+{
+  echo "talkrypt release build provenance"
+  echo "version:   $VERSION"
+  echo "git:       $GITREV"
+  echo "built-utc: $STAMP"
+  echo "host:      $(uname -srm 2>/dev/null || echo unknown)"
+  echo "rustc:     $(rustc -V 2>/dev/null || echo unknown)"
+  echo "rustc-vV:"
+  rustc -vV 2>/dev/null | sed 's/^/  /' || echo "  unknown"
+  echo "cargo:     $(cargo -V 2>/dev/null || echo unknown)"
+  echo "toolchain-pin: $(sed -n 's/^channel = //p' rust-toolchain.toml 2>/dev/null | tr -d '"' || echo none)"
+  echo "cargo-lock-sha256: $( (command -v sha256sum >/dev/null && sha256sum Cargo.lock || shasum -a 256 Cargo.lock) 2>/dev/null | cut -d' ' -f1)"
+} > "$OUT/BUILD-PROVENANCE" 2>/dev/null || true
+
+# Release artifact extensions (everything a user downloads) + the SBOM(s) and the
+# BUILD-PROVENANCE (L5-02). Excludes the sums, manifest, verifier scripts, stage/.
 shopt -s nullglob
 ARTIFACTS=()
-for f in "$OUT"/*.tar.gz "$OUT"/*.zip "$OUT"/*.dmg "$OUT"/*.deb "$OUT"/*.apk "$OUT"/*.aab "$OUT"/*.ipa "$OUT"/*.xcframework.zip; do
+for f in "$OUT"/*.tar.gz "$OUT"/*.zip "$OUT"/*.dmg "$OUT"/*.deb "$OUT"/*.apk "$OUT"/*.aab "$OUT"/*.ipa "$OUT"/*.xcframework.zip "$OUT"/*.cdx.json "$OUT"/BUILD-PROVENANCE; do
   ARTIFACTS+=("$(basename "$f")")
 done
 shopt -u nullglob

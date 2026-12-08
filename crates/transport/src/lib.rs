@@ -117,4 +117,15 @@ pub trait Transport: Send + Sync {
     fn status(&self) -> TransportStatus;
     /// Our own endpoint (the address peers dial to reach us).
     fn local_endpoint(&self) -> Endpoint;
+
+    /// Whether this transport conceals the dialer's network identity (real IP) from
+    /// the endpoint and on-path observers — i.e. an anonymizing overlay (Tor onion,
+    /// Nym mixnet). Clearnet transports (LAN/TCP) return `false`. Used to enforce the
+    /// F-25 `require_anon` policy centrally in `Core::connect` (L3-01): a chat whose
+    /// invite requires an anonymizing transport must never be joined over a clearnet
+    /// leg regardless of which entry point initiated the join. Defaults to `false` so
+    /// a new transport is treated as non-anonymizing until it proves otherwise.
+    fn is_anonymizing(&self) -> bool {
+        false
+    }
 }

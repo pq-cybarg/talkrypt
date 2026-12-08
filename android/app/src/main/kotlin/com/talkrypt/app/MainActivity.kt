@@ -173,6 +173,17 @@ class MainActivity : Activity() {
         ChatService.startIfNeeded(this)
     }
 
+    override fun onStop() {
+        super.onStop()
+        // L4-03: when the activity is FULLY backgrounded, drop the cached device key
+        // from the managed heap so a device seized/dumped while the app is frozen does
+        // not yield it from RAM. Dropping the Kotlin reference lets the Rust-side
+        // DeviceKey Arc reach zero and zeroize on drop; it is transparently re-derived
+        // from the sealed seed on next use (onResume). The always-on ChatService keeps
+        // its own session state, so connectivity is unaffected.
+        cachedDeviceKey = null
+    }
+
     // Match the system bars to the app background. The setters are deprecated on
     // API 35 (no-ops under edge-to-edge, which we already handle via insets) but
     // still tint the bars on older devices.

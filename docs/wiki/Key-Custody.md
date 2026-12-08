@@ -62,7 +62,7 @@ not on talkrypt (`docs/SECURITY-AUDIT.md §3b`).
 
 ## The desktop helper
 
-`talkrypt-helper` is a separate Rust sidecar that reuses the audited core (no
+`talkrypt-helper` is a separate Rust sidecar that reuses the shared core (no
 second-language reimplementation). The app talks to it over an **owner-only IPC
 channel** — a `0600` Unix socket in a `0700` dir (macOS/Linux) or an SDDL-ACL'd
 Named Pipe bound to the user's SID (Windows). It exposes Seal/Unseal, named blob

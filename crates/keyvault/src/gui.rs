@@ -51,10 +51,14 @@ impl KdfChoice {
     }
     fn label(self) -> &'static str {
         match self {
-            KdfChoice::Desktop => "desktop — Argon2id 256 MiB",
-            KdfChoice::Mobile => "mobile — Argon2id 64 MiB",
-            KdfChoice::Embedded => "embedded — Argon2id 16 MiB",
-            KdfChoice::Fips => "fips — PBKDF2-HMAC-SHA384",
+            // L6-05: the labels cue relative strength — desktop is the recommended
+            // default for a high-value offline key; mobile/embedded/fips are
+            // memory-hardness DOWNGRADES chosen for RAM constraints or standards
+            // compliance, not because they are stronger (see docs/FORMAL-SEAL.md).
+            KdfChoice::Desktop => "desktop — Argon2id 256 MiB (strongest; recommended)",
+            KdfChoice::Mobile => "mobile — Argon2id 64 MiB (lower memory)",
+            KdfChoice::Embedded => "embedded — Argon2id 16 MiB (weakest; tight RAM only)",
+            KdfChoice::Fips => "fips — PBKDF2-HMAC-SHA384 (standards; not memory-hard)",
         }
     }
 }

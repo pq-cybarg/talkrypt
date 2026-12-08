@@ -14,7 +14,6 @@
 
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem1024};
-use rand::rngs::OsRng;
 
 use crate::aead::{open as aead_open, seal as aead_seal};
 use crate::error::{CryptoError, Result};
@@ -32,7 +31,9 @@ pub struct HpkeKeyPair {
 impl HpkeKeyPair {
     /// Generate a recipient key pair; share `public()` with senders.
     pub fn generate() -> HpkeKeyPair {
-        let (dk, ek) = MlKem1024::generate(&mut OsRng);
+        // Health-gated RNG (SP 800-90B startup check, F-4) — same path as every
+        // other keygen in the crate (hybrid.rs/treekem.rs), not raw OsRng (L1-01).
+        let (dk, ek) = MlKem1024::generate(&mut crate::rng::SecureRng::new());
         HpkeKeyPair {
             dk,
             public: ek.as_bytes().as_slice().to_vec(),
@@ -74,7 +75,7 @@ pub fn encrypt_with_label(
         .map_err(|_| CryptoError::Malformed("ml-kem encapsulation key length"))?;
     let ek = KemEk::from_bytes(&enc);
     let (kem_ct, ss) = ek
-        .encapsulate(&mut OsRng)
+        .encapsulate(&mut crate::rng::SecureRng::new()) // health-gated (L1-01)
         .map_err(|_| CryptoError::Malformed("ml-kem encapsulation failed"))?;
     let info = labeled_content(label, context);
     let (key, nonce) = derive(ss.as_slice(), &info);

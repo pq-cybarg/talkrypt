@@ -11,14 +11,22 @@ through the `talkrypt-ffi` crate (uniffi). The security-critical code is
 written once; no platform reimplements crypto or protocol.
 
 ```
-                       talkrypt-core (Rust, audited once)
+                       talkrypt-core (Rust, shared core)
                                   │
                           talkrypt-ffi (uniffi)
         ┌──────────────┬──────────┴───────────┬───────────────┐
    Kotlin (Android)  Swift (iOS/macOS)   Python/…        C ABI (desktop)
         │                  │                  │                │
-   Android app        (future)          scripting       Tauri/native shell
+   Android app       (reference only;    scripting      egui app (built)
+     (built)          not built — see     (bindings)     — NOT Tauri; the
+                      ios/README.md)                     Tauri shell was
+                                                         superseded, never built
 ```
+
+Maturity, honestly: **Android** and the **egui desktop** app are built and tested;
+**iOS is reference-only** (no committed app target — `ios/README.md`); the Tauri
+shell shown in earlier drafts was superseded by egui and never built. The diagram
+shows the *seams*, not a claim that every branch is a shipped product.
 
 The exported API (`TalkryptClient`): `host(listen, channel)`, `join(uri)`,
 `send(text)`, `invite_uri()`, `safety_number()`, `peer_count()`,
@@ -80,9 +88,18 @@ Three clients, all over the same core:
    that exists.)
 3. **Key-custody helper** (`talkrypt-helper`) — below.
 
+> **Storage location (custody note, L6-02).** The desktop app roots identities and
+> chat history under the platform data dir (`~/Library/Application Support/talkrypt`
+> on macOS, `%LOCALAPPDATA%\talkrypt` on Windows, `$XDG_DATA_HOME`/`~/.local/share`
+> on Linux). If NONE of `HOME` / `XDG_DATA_HOME` / `LOCALAPPDATA` is set, it falls
+> back to the **temp directory** — which is NOT persistent and may be world-readable.
+> The app shows a persistent red in-window banner when this happens; if you see it,
+> set `HOME` (or the platform data dir) and restart before trusting the app with
+> keys. Ephemeral identities (the default) hold nothing at rest regardless.
+
 ## Desktop key-custody helper (`talkrypt-helper`)
 
-The desktop helper sidecar is a **Rust crate that reuses the audited core**
+The desktop helper sidecar is a **Rust crate that reuses the shared core**
 (`crates/helper`), resolving roadmap decision #1 in favor of the single-core
 principle — no separate Go/second-language helper. The app connects over an
 owner-only **Unix socket** (`<base>/helper.sock`, `chmod 0600`; macOS under
@@ -100,7 +117,7 @@ under-protected pipe.
 
 ## Why this shape
 
-A single audited core eliminates the worst risk in cross-platform secure
+A single shared core eliminates the worst risk in cross-platform secure
 messengers: divergent, separately-buggy crypto per platform. Here a fix in
 `talkrypt-crypto` reaches every platform at once — and the desktop helper is
 part of that same core, not a parallel implementation.

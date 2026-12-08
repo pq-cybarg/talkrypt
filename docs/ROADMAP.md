@@ -142,7 +142,7 @@ implementation — flagged here rather than silently adopted:
 
 1. **Separate helper process vs. single Rust core. → RESOLVED: option (a).**
    The desktop helper is a **Rust crate (`crates/helper`, `talkrypt-helper`)
-   that reuses the audited core** — no second-language reimplementation, so the
+   that reuses the shared core** — no second-language reimplementation, so the
    audit surface stays unified. It speaks a small length-prefixed protocol over
    an owner-only Unix socket (macOS/Linux; `chmod 0600` in a `0700` dir) and
    performs only IPC + custody: sealing via `talkrypt_server::keystore`

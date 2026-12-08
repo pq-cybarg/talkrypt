@@ -35,6 +35,11 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    # RUSTUP_TOOLCHAIN overrides the repo's `rust-toolchain.toml` stable pin (L5-03),
+    # which cargo-fuzz's inner `cargo build` would otherwise pick up — fuzzing needs
+    # nightly for `-Z sanitizer`. The env var beats the toml file.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v6
       - name: Install nightly + cargo-fuzz

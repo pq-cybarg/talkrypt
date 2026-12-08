@@ -24,3 +24,29 @@ pub type Hash = sha2::Sha384;
 pub const HASH_TOKEN: &str = "sha3-384";
 #[cfg(feature = "cnsa-sha2")]
 pub const HASH_TOKEN: &str = "sha384";
+
+#[cfg(not(feature = "cnsa-sha2"))]
+use sha3::Digest as _HashDigest;
+#[cfg(feature = "cnsa-sha2")]
+use sha2::Digest as _HashDigest;
+
+/// A length-extension-RESISTANT fingerprint of `parts` (concatenated in order),
+/// truncated to `N` bytes, using the project hash — **SHA3-384** by default (a
+/// Keccak sponge) or **SHA-384** under `cnsa-sha2` (truncated SHA-512). BOTH are
+/// immune to the length-extension attack that makes raw **SHA-256** unsafe for a
+/// `H(secret ‖ message)` construction. Use this for every internal content
+/// fingerprint and any context hash that mixes in a secret; never raw SHA-256.
+/// (For a value whose SOLE purpose is to authenticate under a secret key, prefer
+/// the keyed `kdf::mac_kdf` / KMAC256; this is for fingerprints + defense-in-depth.)
+pub fn fingerprint<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
+    const _: () = ();
+    assert!(N <= 48, "the project hash produces 48 bytes");
+    let mut h = Hash::new();
+    for p in parts {
+        _HashDigest::update(&mut h, p);
+    }
+    let d = h.finalize();
+    let mut out = [0u8; N];
+    out.copy_from_slice(&d[..N]);
+    out
+}

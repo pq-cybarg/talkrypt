@@ -8,7 +8,7 @@
 
 ## The coverage claim, stated honestly
 
-talkrypt covers the **full platform gamut by architecture**: one audited Rust core
+talkrypt covers the **full platform gamut by architecture**: one shared Rust core
 (`talkrypt-core` + `talkrypt-crypto`) reached by every client through either a direct
 link or the `talkrypt-ffi` (uniffi) boundary, so no platform reimplements crypto or
 protocol. That universality is real. What varies per platform is **build + validation

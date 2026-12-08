@@ -181,6 +181,16 @@ const MAX_ARGON2_M_KIB: u32 = 1_048_576; // 1 GiB arena ceiling
 const MAX_ARGON2_T: u32 = 16; // passes
 const MAX_ARGON2_P: u32 = 16; // lanes
 const MAX_PBKDF2_ITER: u32 = 10_000_000;
+// L1-04: LOWER floors mirroring the WEAKEST shipped preset so a parsed (attacker-
+// supplied) KDF descriptor can never fall below the weakest tier talkrypt itself
+// ships — a tampered-but-openable re-seal cannot silently downgrade to a trivial KDF.
+// Embedded Argon2id is 16 MiB / 2 passes / 1 lane; the FIPS/standards PBKDF2 preset
+// is 600 000 iterations (NIST SP 800-132 floor). `Kdf::desktop/mobile/embedded` and
+// `LEGACY_KDF` (19 456/2/1) all satisfy these, so no shipped blob is rejected.
+const MIN_ARGON2_M_KIB: u32 = 16_384; // 16 MiB (embedded preset)
+const MIN_ARGON2_T: u32 = 2;
+const MIN_ARGON2_P: u32 = 1;
+const MIN_PBKDF2_ITER: u32 = 600_000;
 
 fn read_kdf(r: &mut Reader) -> Result<Kdf> {
     match r.get_u8()? {
@@ -189,12 +199,18 @@ fn read_kdf(r: &mut Reader) -> Result<Kdf> {
             if m > MAX_ARGON2_M_KIB || t > MAX_ARGON2_T || p > MAX_ARGON2_P {
                 return Err(CoreError::Seal("argon2 parameters out of bounds"));
             }
+            if m < MIN_ARGON2_M_KIB || t < MIN_ARGON2_T || p < MIN_ARGON2_P {
+                return Err(CoreError::Seal("argon2 parameters below the minimum work factor"));
+            }
             Ok(Kdf::Argon2id { m, t, p })
         }
         1 => {
             let iter = r.get_u32()?;
             if iter > MAX_PBKDF2_ITER {
                 return Err(CoreError::Seal("pbkdf2 iteration count out of bounds"));
+            }
+            if iter < MIN_PBKDF2_ITER {
+                return Err(CoreError::Seal("pbkdf2 iteration count below the minimum"));
             }
             Ok(Kdf::Pbkdf2 { iter })
         }
@@ -812,7 +828,7 @@ mod tests {
             SEED,
             SealOptions {
                 passphrase: Some(b"pw"),
-                kdf: Some(Kdf::Pbkdf2 { iter: 1000 }),
+                kdf: Some(Kdf::Pbkdf2 { iter: 600_000 }),
                 ..Default::default()
             },
         )
@@ -828,7 +844,7 @@ mod tests {
             SEED,
             SealOptions {
                 passphrase: Some(b"pw"),
-                kdf: Some(Kdf::Argon2id { m: 16, t: 1, p: 1 }), // tiny = fast test
+                kdf: Some(Kdf::Argon2id { m: 16_384, t: 2, p: 1 }), // floor preset (embedded)
                 ..Default::default()
             },
         )
@@ -847,7 +863,7 @@ mod tests {
             SEED,
             SealOptions {
                 passphrase: Some(b"pw"),
-                kdf: Some(Kdf::Pbkdf2 { iter: 1000 }),
+                kdf: Some(Kdf::Pbkdf2 { iter: 600_000 }),
                 ..Default::default()
             },
         )
@@ -888,7 +904,7 @@ mod tests {
             SEED,
             SealOptions {
                 passphrase: Some(b"pw"),
-                kdf: Some(Kdf::Pbkdf2 { iter: 1000 }),
+                kdf: Some(Kdf::Pbkdf2 { iter: 600_000 }),
                 ..Default::default()
             },
         )
@@ -908,7 +924,7 @@ mod tests {
             SEED,
             SealOptions {
                 passphrase: Some(b"pw"),
-                kdf: Some(Kdf::Pbkdf2 { iter: 1000 }),
+                kdf: Some(Kdf::Pbkdf2 { iter: 600_000 }),
                 ..Default::default()
             },
         )
@@ -996,7 +1012,9 @@ mod proofs {
         // round-trip holds for any IN-BOUNDS descriptor. Out-of-bounds rejection is
         // proven separately below.
         let (m, t, p): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
-        kani::assume(m <= MAX_ARGON2_M_KIB && t <= MAX_ARGON2_T && p <= MAX_ARGON2_P);
+        kani::assume(m >= MIN_ARGON2_M_KIB && m <= MAX_ARGON2_M_KIB);
+        kani::assume(t >= MIN_ARGON2_T && t <= MAX_ARGON2_T);
+        kani::assume(p >= MIN_ARGON2_P && p <= MAX_ARGON2_P);
         let a = Kdf::Argon2id { m, t, p };
         let mut wa = Writer::new();
         write_kdf(&mut wa, a);
@@ -1005,7 +1023,7 @@ mod proofs {
         assert!(matches!(read_kdf(&mut ra), Ok(k) if k == a));
 
         let iter: u32 = kani::any();
-        kani::assume(iter <= MAX_PBKDF2_ITER);
+        kani::assume(iter >= MIN_PBKDF2_ITER && iter <= MAX_PBKDF2_ITER);
         let b = Kdf::Pbkdf2 { iter };
         let mut wb = Writer::new();
         write_kdf(&mut wb, b);
@@ -1021,6 +1039,20 @@ mod proofs {
     fn read_kdf_rejects_out_of_bounds_cost() {
         let (m, t, p): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
         kani::assume(m > MAX_ARGON2_M_KIB || t > MAX_ARGON2_T || p > MAX_ARGON2_P);
+        let mut w = Writer::new();
+        write_kdf(&mut w, Kdf::Argon2id { m, t, p });
+        let b = w.into_vec();
+        let mut r = Reader::new(&b);
+        assert!(read_kdf(&mut r).is_err());
+    }
+
+    /// L1-04: `read_kdf` also REJECTS a cost parameter BELOW the minimum work factor,
+    /// so a tampered-but-openable re-seal cannot downgrade below the weakest shipped tier.
+    #[kani::proof]
+    fn read_kdf_rejects_below_floor_cost() {
+        let (m, t, p): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
+        kani::assume(m <= MAX_ARGON2_M_KIB && t <= MAX_ARGON2_T && p <= MAX_ARGON2_P);
+        kani::assume(m < MIN_ARGON2_M_KIB || t < MIN_ARGON2_T || p < MIN_ARGON2_P);
         let mut w = Writer::new();
         write_kdf(&mut w, Kdf::Argon2id { m, t, p });
         let b = w.into_vec();

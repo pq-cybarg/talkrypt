@@ -11,7 +11,7 @@ There is also a **native desktop GUI** — `crates/desktop` (`talkrypt-desktop`,
 egui/eframe, links the core directly) — which **`package.sh` now ships in the
 host-OS package** (its windowing/GL libs don't cross-compile like the headless
 CLI, so it rides only in the host's `.tar.gz`/`.dmg`/`.zip`; `TALKRYPT_DESKTOP=off`
-to skip). All clients share the same audited core the Android app consumes through
+to skip). All clients share the same shared core the Android app consumes through
 `crates/ffi`.
 
 ## Scripts

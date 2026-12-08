@@ -109,7 +109,7 @@ over it.
 ```
 crates/wire        bounded length-prefixed codec
 crates/crypto      CryptoSuite trait + registry; hybrid PQ Double Ratchet (the security core)
-crates/transport   Transport trait: LoopbackTransport (tests), TcpTransport (dev), Arti (planned)
+crates/transport   Transport trait: LoopbackTransport (tests), TcpTransport (dev), Arti onion (feature `tor`, built)
 crates/core        ChatDescriptor + invite, authenticated handshake, session engine
 crates/topology    P2P / Hub / Hybrid connection strategies
 crates/cli         the `talkrypt` binary (demo / host / join REPL)
@@ -144,7 +144,7 @@ A feature-oriented **[wiki](docs/wiki/index.md)** covers everything talkrypt doe
 
 ```
 cargo build --workspace
-cargo test  --workspace      # ~243 tests, fully offline (loopback transport)
+cargo test  --workspace      # the full workspace suite, fully offline (loopback transport)
 cargo run -p talkrypt-cli -- demo
 ```
 
@@ -163,7 +163,7 @@ REPL commands: `/invite`, `/verify`, `/peers`, `/quit`.
 
 ## Status
 
-Working & tested today (80 tests, fully offline):
+Working & tested today (fully offline):
 
 - Hybrid PQ Double Ratchet crypto core + suite registry.
 - **Crypto suites:** Double Ratchet (`tk.dr.*`, default), PQ-Noise

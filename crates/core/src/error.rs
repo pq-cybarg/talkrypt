@@ -14,6 +14,11 @@ pub enum CoreError {
     Handshake(&'static str),
     #[error("peer identity verification failed")]
     PeerAuthFailed,
+    /// F-25 / L3-01: the chat's invite requires an anonymizing transport (Tor/Nym)
+    /// but the join was attempted over a clearnet transport. Refused before any dial
+    /// so the joiner's real IP is never exposed to the endpoint.
+    #[error("this chat requires an anonymizing transport (Tor/Nym); refusing to dial over clearnet")]
+    RequiresAnonymizingTransport,
     #[error("not in the group yet (still joining)")]
     GroupNotReady,
     #[error("unknown crypto suite '{0}'; enable this suite to join this chat")]

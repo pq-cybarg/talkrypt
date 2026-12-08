@@ -47,7 +47,13 @@ const ACCEPT_BACKLOG: usize = 256;
 /// `open_stream` is a mixnet round-trip to the (attacker-nameable) recipient held
 /// under the shared client mutex; without a bound a silent recipient would stall
 /// the mutex and head-of-line-block every other dial on the singleton client.
-const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+/// L3-02: lowered 120s -> 45s to shrink that head-of-line window. The nym-sdk
+/// serializes dials/listen-registration behind this one client mutex by design, so
+/// each dial to a silent recipient still blocks others for up to this bound; 45s is
+/// comfortably above a healthy mixnet round-trip while bounding a malicious/dead
+/// `nym:` leg's impact. A per-recipient penalty/backoff is a candidate future
+/// hardening if multi-dial throughput over Nym becomes load-bearing.
+const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn io<E: std::fmt::Display>(e: E) -> TransportError {
     TransportError::Io(e.to_string())
@@ -336,6 +342,11 @@ impl Transport for NymTransport {
 
     fn local_endpoint(&self) -> Endpoint {
         self.endpoint()
+    }
+
+    /// The Nym mixnet conceals the dialer's IP (L3-01 / F-25).
+    fn is_anonymizing(&self) -> bool {
+        true
     }
 }
 

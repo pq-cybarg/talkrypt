@@ -254,13 +254,18 @@ impl ChatDescriptor {
     /// suite id encodes the KEM posture, a posture mismatch yields a different
     /// root and the handshake fails closed.
     pub fn derive_root(&self) -> [u8; 32] {
-        // Keyed by the secret invite token; resolved suite id as the domain
-        // label. KMAC256 under SHA-3, HKDF-HMAC-SHA384 under cnsa-sha2.
+        // Keyed by the secret invite token; the full SCHEME FINGERPRINT (resolved
+        // suite id ‖ suite_params, SHA3-256 via `scheme_hash`) as the domain label.
+        // L3-03: binding the whole scheme — not just the suite id — makes a MITM
+        // downgrade of `suite_params` (e.g. weaker padding/scheme options) change the
+        // root, so the handshake fails *because the roots differ* (tamper-evident),
+        // not merely because a registry lookup misses. KMAC256 under SHA-3,
+        // HKDF-HMAC-SHA384 under cnsa-sha2.
         let mut base = [0u8; 32];
         talkrypt_crypto::kdf::mac_kdf(
             &self.invite_token,
             ROOT_SALT,
-            self.resolved_suite_id().as_bytes(),
+            &self.scheme_hash(),
             &mut base,
         );
         // F-25: when the chat requires an anonymizing transport, bind that policy

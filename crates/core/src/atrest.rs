@@ -27,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::error::{CoreError, Result};
@@ -103,9 +102,10 @@ impl SealedFileStore {
     }
 
     fn chat_hash(chat: &str) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(chat.as_bytes());
-        h.finalize().into()
+        // SHA3-384 (SHA2-384 under cnsa-sha2), truncated to 32 — the project hash,
+        // not raw SHA-256. A non-secret path-derivation fingerprint, moved onto the
+        // length-extension-resistant hash for uniformity with the rest of the stack.
+        talkrypt_crypto::hash::fingerprint::<32>(&[chat.as_bytes()])
     }
 
     fn chat_dir(&self, subdir: &str, chat_hash: &[u8; 32]) -> PathBuf {
@@ -207,12 +207,33 @@ impl HistoryStore for SealedFileStore {
     }
 }
 
-/// Write `bytes` to `path` atomically: write a sibling temp file, then rename over the
-/// target (rename is atomic on the platforms we support).
+/// Write `bytes` to `path` durably and atomically: write a sibling temp file, **fsync
+/// it**, rename over the target, then **fsync the parent directory** so the rename and
+/// the data both reach stable storage. Without the fsyncs (L4-02) a power-loss or
+/// process-kill between the write and the metadata flush could leave a zero-length or
+/// truncated target — most sharply for the first-run DEK keyfile, whose loss renders
+/// the whole store unopenable. The temp file holds only AEAD-sealed ciphertext, so no
+/// plaintext is ever exposed on the interrupted path.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    use std::io::Write;
+    // Unique temp sibling (pid-tagged) so two processes sharing a store dir don't
+    // collide on a fixed `.tmp` name.
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?; // flush data+metadata of the temp file before the rename
+    }
+    fs::rename(&tmp, path)?;
+    // fsync the directory so the rename itself is durable (best-effort: some
+    // platforms/filesystems don't support directory fsync and return an error we
+    // intentionally ignore — the file sync above is the load-bearing durability step).
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -468,7 +468,13 @@ impl Frame {
                 if n > 100_000 {
                     return None;
                 }
-                let mut entries = Vec::with_capacity(n as usize);
+                // L2-01: bound the EAGER allocation by the bytes actually remaining
+                // (each entry is >= leaf u32 + len-prefixed 48-byte fp = 56 wire bytes),
+                // so a truncated frame claiming n=100000 cannot pre-allocate ~5.2 MB
+                // before the loop reads anything. A legitimate roster's bytes are
+                // present, so `n` entries are reserved; the Vec still grows if needed.
+                let cap = (n as usize).min(r.remaining() / 56);
+                let mut entries = Vec::with_capacity(cap);
                 for _ in 0..n {
                     let leaf = r.get_u32().ok()?;
                     let fpv = r.get_bytes().ok()?;
@@ -560,6 +566,29 @@ pub fn fuzz_decode_frame(bytes: &[u8]) -> bool {
         }
         None => false,
     }
+}
+
+/// Fuzzing shim (L2-02): the `PromoteBody` and `ConsentBody` SECOND-STAGE decoders
+/// are attacker-reachable and run BEFORE the ML-DSA signature over the body is
+/// verified (decode must produce the bytes the signature covers), so they need the
+/// same no-panic + round-trip contract as the outer frame. Only compiled under the
+/// `fuzzing` feature.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_decode_promote_consent(bytes: &[u8]) -> bool {
+    let mut any = false;
+    if let Some(b) = PromoteBody::decode(bytes) {
+        any = true;
+        let re = b.encode();
+        let round = PromoteBody::decode(&re).expect("re-decode of encoded PromoteBody must succeed");
+        assert_eq!(re, round.encode(), "PromoteBody encode/decode must round-trip");
+    }
+    if let Some(c) = ConsentBody::decode(bytes) {
+        any = true;
+        let re = c.encode();
+        let round = ConsentBody::decode(&re).expect("re-decode of encoded ConsentBody must succeed");
+        assert_eq!(re, round.encode(), "ConsentBody encode/decode must round-trip");
+    }
+    any
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,10 +1309,10 @@ impl SeenSet {
 
 /// SHA-256 fingerprint of a (group) ciphertext, the gossip dedup key.
 pub(crate) fn gossip_id(ciphertext: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(ciphertext);
-    h.finalize().into()
+    // SHA3-384 (SHA2-384 under cnsa-sha2) truncated to 32 — the project hash, not raw
+    // SHA-256. Non-secret (a public ciphertext), so uniformity rather than a fix; the
+    // 32-byte width is kept because the DeliveryAck wire + SeenSet key on it.
+    talkrypt_crypto::hash::fingerprint::<32>(&[ciphertext])
 }
 
 /// The chat engine handle. Cheap to clone (shared inner state).
@@ -2045,6 +2074,15 @@ impl Core {
 
     /// Dial a peer endpoint and run the initiator handshake.
     pub async fn connect(&self, endpoint: &str) -> Result<[u8; 48]> {
+        // F-25 / L3-01: CENTRAL enforcement of the require_anon policy. Every join
+        // entry point (FFI join / join_linked / join_segment, desktop, TUI, CLI)
+        // dials through this method, so one check here closes the clearnet-leak holes
+        // that per-entry-point checks had missed: if the invite requires an
+        // anonymizing transport, refuse to dial over a non-anonymizing (clearnet) one
+        // BEFORE any socket is opened, so the joiner's real IP is never exposed.
+        if self.inner.descriptor.require_anon && !self.inner.transport.is_anonymizing() {
+            return Err(crate::error::CoreError::RequiresAnonymizingTransport);
+        }
         // F-26: bound the dial and the first-handshake round-trip (both go to the
         // attacker-nameable socket) so a stalling endpoint can't hang us forever.
         let mut stream = tokio::time::timeout(
