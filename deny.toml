@@ -39,21 +39,31 @@ ignore = [
   # when Arti/sqlx move to libsqlite3-sys >= 0.39 and the version bump supersedes it.
   "RUSTSEC-2026-0459",
 
-  # ---- Unmaintained-crate notices (NOT vulnerabilities; no fix available) ----
-  # cargo-deny errors on "unmaintained" advisories; cargo-audit treats them as
-  # warnings. These are transitive deps with no known vulnerability — just no
-  # active upkeep — so they don't gate a release. Each is verified present in the
-  # current graph; revisit when a maintained replacement propagates upstream.
-  "RUSTSEC-2024-0436", # paste 1.0.15 — unmaintained proc-macro (transitive; no CVE)
-  "RUSTSEC-2026-0192", # ttf-parser 0.25.1 — unmaintained (via egui bundled-font parsing)
-  "RUSTSEC-2026-0370", # zvariant — unmaintained (zbus desktop-notification stack)
-  "RUSTSEC-2026-0371", # zbus_names — unmaintained (zbus stack)
-  "RUSTSEC-2026-0372", # zvariant_derive — unmaintained (zbus stack)
-  "RUSTSEC-2026-0374", # basic-toml — unmaintained (transitive)
+  # ---- Unmaintained-crate notices (NOT vulnerabilities) ----
+  # Policy: an "unmaintained" notice is resolved by CODE REVIEW, not a silent
+  # ignore. Every entry below has a reviewed disposition row in
+  # docs/compliance/unmaintained-crate-review.md establishing its build path,
+  # runtime reachability, and the source-review verdict (all are retain-reviewed:
+  # none is on the default load-bearing crypto/engine runtime path, and none is
+  # reachable by attacker-controlled bytes before signature/AEAD verification).
+  # cargo-deny errors on "unmaintained" under some configs; cargo-audit treats
+  # them as warnings. Re-review (don't reflexively re-ignore) on any new notice,
+  # and prune the moment the crate leaves the graph.
+  "RUSTSEC-2024-0436", # paste 1.0.15 — compile-time proc-macro (fs-mistrust → arti)
+  "RUSTSEC-2026-0173", # proc-macro-error2 — compile-time proc-macro (transitive derive)
+  "RUSTSEC-2024-0388", # derivative 2.2.0 — compile-time proc-macro (nym cosmos EC stack)
+  "RUSTSEC-2026-0441", # pin-utils — compile-time macro util (futures-util); no runtime I/O
+  "RUSTSEC-2025-0141", # bincode 1.x/2.x — nym/dev transitive; NOT on the talkrypt wire path
+  "RUSTSEC-2026-0192", # ttf-parser 0.25.1 — desktop-GUI; parses egui BUNDLED fonts only
+  "RUSTSEC-2026-0370", # zvariant — Linux-only zbus desktop-notification stack
+  "RUSTSEC-2026-0371", # zbus_names — Linux-only zbus stack
+  "RUSTSEC-2026-0372", # zvariant_derive — Linux-only zbus stack (proc-macro)
+  "RUSTSEC-2026-0374", # basic-toml — build-time codegen (askama → uniffi_bindgen)
+  "RUSTSEC-2024-0449", # unsafe-libyaml — nym-only config YAML; OFF the content path (reviewed)
   # Surfaced by the Arti 0.42 -> 0.48 bump's refreshed dep graph (PR #123). Both are
   # unmaintained notices, not vulnerabilities, with no fix available upstream yet.
-  "RUSTSEC-2026-0543", # chrono — unmaintained (transitive; time formatting in the tor stack)
-  "RUSTSEC-2026-0542", # humantime — unmaintained (wraps chrono; transitive)
+  "RUSTSEC-2026-0543", # chrono — tor-stack time formatting (local time, not peer input)
+  "RUSTSEC-2026-0542", # humantime — tor-stack duration fmt (our own timeouts)
 ]
 
 [licenses]
