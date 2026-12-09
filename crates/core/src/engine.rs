@@ -1401,7 +1401,7 @@ impl Core {
         identity: IdentityKeyPair,
         suite: Arc<dyn CryptoSuite>,
         transport: Arc<dyn Transport>,
-        descriptor: ChatDescriptor,
+        mut descriptor: ChatDescriptor,
         role: GroupRole,
         relayed: bool,
         leaf_sig_mode: LeafSigMode,
@@ -1434,6 +1434,16 @@ impl Core {
             }
             _ => None,
         };
+        // Onyx H-1: publish the host's committer (leaf-0) signing key into the
+        // descriptor so the invite the host shares anchors the TreeKEM Welcome. Set
+        // only for the host that just created the group, and only if not already
+        // provided, so a joiner's parsed descriptor is never overwritten.
+        if let (GroupRole::Host, Some(g)) = (role, group.as_ref()) {
+            if descriptor.host_committer_key.is_none() {
+                descriptor.host_committer_key =
+                    g.my_leaf_sig_public().map(|k| k.sig_vk.clone());
+            }
+        }
         let leaf_keypair = match (role, leaf_sig_mode) {
             (GroupRole::Member, LeafSigMode::Derived) => Some(LeafKeyPair::generate_derived(
                 kem_profile,
@@ -5150,7 +5160,15 @@ async fn handle_welcome(inner: &Arc<Inner>, welcome_bytes: Vec<u8>) {
             return;
         }
     };
-    match TreeKemGroup::join_with_welcome(&kp, &welcome) {
+    // Onyx H-1: authenticate the Welcome against the invite's independent host
+    // committer anchor when present (every v8+ invite carries it). A pre-v8 invite
+    // without the anchor takes the legacy path (check skipped) — see plan 0007.
+    let anchor = inner
+        .descriptor
+        .host_committer_key
+        .as_ref()
+        .map(|bytes| IdentityPublic { sig_vk: bytes.clone() });
+    match TreeKemGroup::join_with_welcome(&kp, &welcome, anchor.as_ref()) {
         Ok(mut grp) => {
             // F-16: match the chat's padding so our outgoing messages are bucketed
             // like everyone else's (all members share this from the descriptor).
@@ -5748,6 +5766,10 @@ mod tests {
         let suite = SuiteRegistry::with_defaults()
             .get(DEFAULT_SUITE_ID)
             .unwrap();
+        // NB: these test descriptors carry no `host_committer_key`, so the Onyx H-1
+        // Welcome check is skipped (legacy/unanchored path). Enforcement is exercised
+        // directly at the crypto layer (`treekem::tests::h1_welcome_forged_by_non_host_
+        // is_rejected`) and applies to real v8+ invites, which always carry the anchor.
         Core::new_group(
             IdentityKeyPair::generate(),
             suite,

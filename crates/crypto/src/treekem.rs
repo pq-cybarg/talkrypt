@@ -1425,7 +1425,62 @@ impl TreeKemGroup {
     }
 
     /// Join a group from a Welcome message using the matching leaf key.
-    pub fn join_with_welcome(keypair: &LeafKeyPair, welcome: &Welcome) -> Result<TreeKemGroup> {
+    pub fn join_with_welcome(
+        keypair: &LeafKeyPair,
+        welcome: &Welcome,
+        host_anchor: Option<&IdentityPublic>,
+    ) -> Result<TreeKemGroup> {
+        // Onyx H-1: when the caller supplies an INDEPENDENT host anchor (the invite's
+        // `host_committer_key`, present on every v8+ invite), AUTHENTICATE the Welcome
+        // against it BEFORE trusting any key it carries. Re-verifying each member's PoP
+        // (below) proves key *ownership*, not group *membership*; and the leaf-0/"host"
+        // key that later authenticates rosters/handoffs is itself taken from the
+        // Welcome. Without this an invite-holding relay hop could seed a pending joiner
+        // into a self-consistent group of its own construction. The Welcome's embedded
+        // commit must be committed by the host leaf, whose advertised key equals the
+        // anchor, and the commit signature must verify against that anchored key.
+        //
+        // A `None` anchor is the legacy / pre-v8 path (no anchor in the invite): the
+        // check is skipped. Newly created invites always carry the anchor, so this is a
+        // migration affordance, not the steady state — see plan 0007 (the follow-up is
+        // to require the anchor for group invites once all clients emit v8).
+        if let Some(host_anchor) = host_anchor {
+            let committer_leaf = match welcome.commit.path.first() {
+                Some(n) if n.span == 1 => n.lo,
+                _ => {
+                    return Err(CryptoError::Malformed(
+                        "welcome commit path does not start at a leaf",
+                    ))
+                }
+            };
+            // A fresh joiner only trusts the host anchor. A Welcome committed by an
+            // Increment-4 delegated successor (not the host) would need a host-signed
+            // delegation the joiner cannot yet verify — tracked in plan 0007; until
+            // then the host issues joiners' Welcomes (reject a delegate-issued one).
+            if committer_leaf != HOST_LEAF {
+                return Err(CryptoError::Malformed("welcome not committed by the host leaf"));
+            }
+            let advertised_host_key = welcome
+                .sig_keys
+                .iter()
+                .find(|(l, ..)| *l == HOST_LEAF)
+                .map(|(_, _, k, _)| k)
+                .ok_or(CryptoError::Malformed("welcome carries no host leaf key"))?;
+            if advertised_host_key != host_anchor {
+                return Err(CryptoError::BadSignature);
+            }
+            let from_epoch = welcome
+                .epoch
+                .checked_sub(1)
+                .ok_or(CryptoError::Malformed("welcome epoch underflow"))?;
+            host_anchor
+                .verify(
+                    &commit_auth_transcript(from_epoch, HOST_LEAF, &welcome.commit.encode_body()),
+                    &welcome.commit.commit_sig,
+                )
+                .map_err(|_| CryptoError::BadSignature)?;
+        }
+
         // Borrow (not consume) the keypair: `LeafKeyPair` is a Drop type (zeroizes its
         // secret), and a failed join (e.g. a Welcome meant for another joiner, which a
         // gossip relay may forward through us) MUST NOT burn our pending leaf key — the
@@ -1913,12 +1968,15 @@ mod tests {
         committer: &mut TreeKemGroup,
         followers: &mut [&mut TreeKemGroup],
     ) -> TreeKemGroup {
+        let anchor = committer
+            .my_leaf_sig_public()
+            .expect("committer (host) has a leaf sig key");
         let kp = LeafKeyPair::generate_with(committer.profile());
         let (_leaf, commit, welcome) = committer.add(&kp.key_package()).unwrap();
         for f in followers.iter_mut() {
             f.apply_commit(&commit).unwrap();
         }
-        TreeKemGroup::join_with_welcome(&kp, &welcome).unwrap()
+        TreeKemGroup::join_with_welcome(&kp, &welcome, Some(&anchor)).unwrap()
     }
 
     /// Every KEM profile — hybrid, padded PQ-pure, compact PQ-pure — must form a
@@ -2161,6 +2219,7 @@ mod tests {
     #[test]
     fn commit_and_welcome_wire_roundtrip() {
         let mut a = TreeKemGroup::create();
+        let anchor = a.my_leaf_sig_public().unwrap();
         let kp = LeafKeyPair::generate();
         let (_leaf, commit, welcome) = a.add(&kp.key_package()).unwrap();
 
@@ -2173,8 +2232,40 @@ mod tests {
         assert_eq!(kp2.leaf_public, kp.key_package().leaf_public);
 
         // A joiner can actually use the serialized-then-deserialized Welcome.
-        let b = TreeKemGroup::join_with_welcome(&kp, &welcome2).unwrap();
+        let b = TreeKemGroup::join_with_welcome(&kp, &welcome2, Some(&anchor)).unwrap();
         assert_eq!(a.group_secret(), b.group_secret());
+    }
+
+    /// Onyx H-1: a Welcome forged by a non-host (a self-consistent group of the
+    /// attacker's own construction — valid PoPs, a commit self-signed under the
+    /// attacker's own "host" key) MUST be rejected when checked against the real
+    /// host anchor, while the genuine host Welcome for the same joiner is accepted.
+    #[test]
+    fn h1_welcome_forged_by_non_host_is_rejected() {
+        let mut host = TreeKemGroup::create();
+        let real_anchor = host.my_leaf_sig_public().unwrap();
+
+        // Attacker builds its OWN group (different host key) and adds a joiner. Its
+        // Welcome is internally consistent but signed under the attacker's key.
+        let mut attacker = TreeKemGroup::create_with(host.profile());
+        let kp = LeafKeyPair::generate_with(host.profile());
+        let (_l, _c, forged) = attacker.add(&kp.key_package()).unwrap();
+
+        // Pre-H-1 this join succeeded; it must now fail against the real anchor.
+        assert!(
+            TreeKemGroup::join_with_welcome(&kp, &forged, Some(&real_anchor)).is_err(),
+            "forged Welcome accepted against the real host anchor (H-1 regression)"
+        );
+        // Sanity: it DOES verify against the attacker's own anchor (it is a valid
+        // group, just not the one the descriptor anchors) — so the rejection above
+        // is specifically the anchor mismatch, not a malformed Welcome.
+        let attacker_anchor = attacker.my_leaf_sig_public().unwrap();
+        assert!(TreeKemGroup::join_with_welcome(&kp, &forged, Some(&attacker_anchor)).is_ok());
+
+        // The genuine host Welcome for a fresh joiner is accepted against the anchor.
+        let kp2 = LeafKeyPair::generate_with(host.profile());
+        let (_l2, _c2, good) = host.add(&kp2.key_package()).unwrap();
+        assert!(TreeKemGroup::join_with_welcome(&kp2, &good, Some(&real_anchor)).is_ok());
     }
 
     #[test]

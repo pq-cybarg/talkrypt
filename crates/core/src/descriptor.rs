@@ -18,7 +18,7 @@ pub const URI_SCHEME: &str = "talkrypt://";
 // `vouch_policy`; v6 appends Sub-spec D2 `promotion`; v7 appends F-25
 // `require_anon`. All strictly append-only and read only when `version` is high
 // enough, so v1-v6 invites still parse.
-const DESCRIPTOR_VERSION: u16 = 7;
+const DESCRIPTOR_VERSION: u16 = 8;
 const ROOT_SALT: &[u8] = b"talkrypt-root-v1";
 const PW_ROOT_SALT: &[u8] = b"talkrypt-pw-root-v1";
 /// Folded into `derive_root` ONLY when `require_anon` is set (SECURITY-AUDIT
@@ -175,6 +175,16 @@ pub struct ChatDescriptor {
     /// `false`. Set at creation (not late-bound like the onion endpoint), so both
     /// sides agree on the root.
     pub require_anon: bool,
+    /// Onyx H-1 (v8+): the group host's committer (leaf-0) ML-DSA-87 signing
+    /// public key, as `IdentityPublic` bytes. This is the joiner's INDEPENDENT
+    /// trust anchor for the TreeKEM Welcome: `join_with_welcome` verifies the
+    /// Welcome's embedded commit signature against this key, so an invite-holding
+    /// relay hop cannot seed a joiner into a self-consistent fake group (the PoPs
+    /// in a Welcome prove key *ownership*, not group *membership*). Required for a
+    /// group invite (`group == true`); `None` for a pairwise invite. Set at group
+    /// creation from the host's own leaf key. v1-v7 group invites decode with
+    /// `None` and are rejected on the join path (fail-closed) — re-issue as v8+.
+    pub host_committer_key: Option<Vec<u8>>,
     /// Optional out-of-band channel password. **In-memory only — never encoded
     /// into the invite URI.** When set, it is folded into [`Self::derive_root`]
     /// via Argon2id, so both the invite token *and* the password are required to
@@ -211,8 +221,16 @@ impl ChatDescriptor {
             vouch_policy: crate::vouch::VouchPolicy::default(),
             promotion: None,
             require_anon: false,
+            host_committer_key: None,
             password: None,
         }
+    }
+
+    /// Set (or clear) the group host committer anchor (Onyx H-1). Chainable; set at
+    /// group creation from the host's leaf-0 signing public key bytes.
+    pub fn with_host_committer_key(mut self, key: Option<Vec<u8>>) -> Self {
+        self.host_committer_key = key;
+        self
     }
 
     /// Mark this chat as requiring an anonymizing transport (Tor/Nym); a joiner
@@ -356,17 +374,30 @@ impl ChatDescriptor {
         if self.version >= 7 {
             w.put_u8(self.require_anon as u8);
         }
+        // v8+: Onyx H-1 host committer anchor (append-only after require_anon).
+        // 0 = absent (pairwise), 1 = present (group) followed by the key bytes.
+        if self.version >= 8 {
+            match &self.host_committer_key {
+                None => w.put_u8(0),
+                Some(k) => {
+                    w.put_u8(1);
+                    w.put_bytes(k);
+                }
+            }
+        }
         w.into_vec()
     }
 
     fn decode_bytes(bytes: &[u8]) -> Result<Self> {
         let mut r = talkrypt_wire::Reader::new(bytes);
-        let version = r.get_u32()? as u16;
-        // Accept every version up to the current one; new fields are appended and
-        // read only when `version` is high enough (v1 invites still parse).
-        if version == 0 || version > DESCRIPTOR_VERSION {
-            return Err(CoreError::UnsupportedVersion(version));
+        // Onyx L-5: the version is a u32 on the wire; reject anything that would not
+        // round-trip through the u16 field BEFORE truncating (else e.g. 0x10001 would
+        // alias to v1 and slip past the `> DESCRIPTOR_VERSION` check below).
+        let version_u32 = r.get_u32()?;
+        if version_u32 == 0 || version_u32 > DESCRIPTOR_VERSION as u32 {
+            return Err(CoreError::UnsupportedVersion(version_u32 as u16));
         }
+        let version = version_u32 as u16;
         let topology = TopologyKind::from_tag(r.get_u8()?)?;
         let persistence = Persistence::from_tag(r.get_u8()?)?;
         let suite_id = string(r.get_bytes()?)?;
@@ -380,6 +411,11 @@ impl ChatDescriptor {
             endpoints.push(string(r.get_bytes()?)?);
         }
         let invite_token = r.get_vec()?;
+        // Onyx L-5: the invite token is the 32-byte KMAC key for root0; reject any
+        // other length rather than keying the root with a short/empty attacker value.
+        if invite_token.len() != 32 {
+            return Err(CoreError::Malformed("invite token must be 32 bytes"));
+        }
         let channel = string(r.get_bytes()?)?;
         let group = r.get_u8()? != 0;
         let channel_marking = crate::marking::get_opt(&mut r)?;
@@ -440,6 +476,16 @@ impl ChatDescriptor {
         } else {
             false
         };
+        // v8+: Onyx H-1 host committer anchor (0 = absent, 1 = present + key bytes).
+        let host_committer_key = if version >= 8 {
+            match r.get_u8()? {
+                0 => None,
+                1 => Some(r.get_vec()?),
+                _ => return Err(CoreError::Malformed("host committer key flag")),
+            }
+        } else {
+            None
+        };
         r.finish()
             .map_err(|_| CoreError::Malformed("trailing descriptor bytes"))?;
         Ok(Self {
@@ -460,6 +506,7 @@ impl ChatDescriptor {
             vouch_policy,
             promotion,
             require_anon,
+            host_committer_key,
             // The password is out-of-band; a parsed invite never carries it.
             password: None,
         })
@@ -650,6 +697,7 @@ mod kat {
             vouch_policy: crate::vouch::VouchPolicy::default(),
             promotion: None,
             require_anon: false,
+            host_committer_key: None,
             password: None,
         };
         assert_eq!(
@@ -683,6 +731,7 @@ mod kat {
             vouch_policy: crate::vouch::VouchPolicy::default(),
             promotion: None,
             require_anon: false,
+            host_committer_key: None,
             password: None,
         };
         let back = ChatDescriptor::from_uri(&d.to_uri()).unwrap();
