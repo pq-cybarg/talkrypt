@@ -208,6 +208,32 @@ pub trait CryptoSuite: Send + Sync {
         root0: [u8; KEY_LEN],
         prekey_secret: PrekeySecretHandle,
     ) -> Result<Box<dyn SessionHandle>>;
+
+    /// Onyx M-1 (Option A): begin an initiator session AND return a commitment to the
+    /// session's first-message key contribution, for the caller to sign in the
+    /// handshake `Confirm`. The default returns an empty commitment (no binding) for
+    /// suites that do not implement first-message binding; the load-bearing Double
+    /// Ratchet suite overrides it. An empty commitment means "unbound" downstream.
+    fn begin_session_bound(
+        &self,
+        root0: [u8; KEY_LEN],
+        peer_prekey: &[u8],
+    ) -> Result<(Box<dyn SessionHandle>, Vec<u8>)> {
+        Ok((self.begin_session(root0, peer_prekey)?, Vec::new()))
+    }
+
+    /// Onyx M-1 (Option A): accept a responder session that, when
+    /// `expected_first_commit` is non-empty, ENFORCES the initiator's signed
+    /// first-message commitment on the first received message. The default ignores it
+    /// (no enforcement) for suites without first-message binding.
+    fn accept_session_bound(
+        &self,
+        root0: [u8; KEY_LEN],
+        prekey_secret: PrekeySecretHandle,
+        _expected_first_commit: &[u8],
+    ) -> Result<Box<dyn SessionHandle>> {
+        self.accept_session(root0, prekey_secret)
+    }
 }
 
 /// Opaque, suite-specific prekey secret. The concrete type is hidden behind
@@ -290,6 +316,39 @@ impl CryptoSuite for DoubleRatchetSuite {
             .downcast::<DrPrekeySecret>()
             .map_err(|_| CryptoError::Malformed("prekey secret type mismatch"))?;
         Ok(Box::new(Session::responder(root0, dr.secret, dr.public)))
+    }
+
+    fn begin_session_bound(
+        &self,
+        root0: [u8; KEY_LEN],
+        peer_prekey: &[u8],
+    ) -> Result<(Box<dyn SessionHandle>, Vec<u8>)> {
+        let peer = RatchetPublic::decode(self.profile, peer_prekey)?;
+        let mut session = Session::initiator(root0, peer);
+        // Prime the first send ratchet now so its key contribution is fixed and the
+        // caller can sign the commitment in Confirm (Onyx M-1, Option A).
+        let commit = session.prime_initiator()?;
+        Ok((Box::new(session), commit))
+    }
+
+    fn accept_session_bound(
+        &self,
+        root0: [u8; KEY_LEN],
+        prekey_secret: PrekeySecretHandle,
+        expected_first_commit: &[u8],
+    ) -> Result<Box<dyn SessionHandle>> {
+        let dr = prekey_secret
+            .0
+            .downcast::<DrPrekeySecret>()
+            .map_err(|_| CryptoError::Malformed("prekey secret type mismatch"))?;
+        let expected = if expected_first_commit.is_empty() {
+            None
+        } else {
+            Some(expected_first_commit.to_vec())
+        };
+        Ok(Box::new(Session::responder_bound(
+            root0, dr.secret, dr.public, expected,
+        )))
     }
 }
 

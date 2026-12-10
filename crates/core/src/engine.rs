@@ -10107,10 +10107,13 @@ mod tests {
         let (bob, _bob_rx) = core_on(&fabric, "bob2", &desc_bob);
         let (alice, _a_rx) = core_on(&fabric, "alice2", &desc_alice);
         bob.host().await.unwrap();
-        // Handshake itself completes (auth is by signature), but the diverging
-        // roots mean Bob can never decrypt Alice's traffic.
-        alice.connect("bob2").await.unwrap();
-        alice.send("secret").await.unwrap();
+        // Onyx M-1: with key confirmation the diverging roots now fail the HANDSHAKE
+        // (the responder's confirmation tag won't match); pre-M-1 the handshake
+        // completed and only decryption failed. Either way — handshake error OR a
+        // completed-but-undecryptable session — Bob must never surface a plaintext.
+        if alice.connect("bob2").await.is_ok() {
+            let _ = alice.send("secret").await;
+        }
 
         let (mut bob_rx, _) = (_bob_rx, ());
         // Bob should NOT surface a Message; he gets a decrypt Error instead.

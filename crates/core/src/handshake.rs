@@ -27,8 +27,58 @@ use talkrypt_wire::{Reader, Writer};
 
 use crate::error::{CoreError, Result};
 
-const T_RESP: &[u8] = b"talkrypt-resp-v2";
-const T_CONFIRM: &[u8] = b"talkrypt-confirm-v2";
+// v3 (Onyx M-1): the handshake now binds the session root to the transcript, adds a
+// key-confirmation MAC in each of Resp/Confirm, and carries the initiator's signed
+// commitment to its first ratchet message. A v2 peer's signatures/MACs can never
+// validate under the v3 transcript, so the bump is a clean flag day (the handshake
+// has no in-band version negotiation; both sides derive it from the descriptor).
+const T_RESP: &[u8] = b"talkrypt-resp-v3";
+const T_CONFIRM: &[u8] = b"talkrypt-confirm-v3";
+
+/// Onyx M-1: a tagless hash of the full handshake transcript, used to (a) bind the
+/// session root and (b) key the confirmation MACs. Both parties compute it from
+/// their agreed view of the handshake fields.
+fn transcript_hash(
+    suite_id: &str,
+    id_i: &IdentityPublic,
+    nonce_i: &[u8],
+    id_r: &IdentityPublic,
+    prekey: &[u8],
+    nonce_r: &[u8],
+) -> [u8; 48] {
+    let t = handshake_transcript(b"talkrypt-hs-th-v3", suite_id, id_i, nonce_i, id_r, prekey, nonce_r);
+    talkrypt_crypto::hash::fingerprint::<48>(&[&t])
+}
+
+/// Onyx M-1: bind the invite-derived `root0` to the handshake transcript. A MITM who
+/// alters any transcript field (prekey, identity, nonce, suite, or the F-25/password
+/// bits already folded into `root0`) yields a different session root — so the session
+/// fails closed, not just the signature. Both honest parties derive the same value.
+///
+/// Uses the project's standard keyed KDF (`kdf::mac_kdf` = KMAC256 under SHA-3, or
+/// HKDF-HMAC-SHA384 under `cnsa-sha2`) with `root0` as the key and the transcript
+/// hash as the message — the same primitive as the ratchet root/chain KDF and the
+/// invite-MAC, not a prefix-keyed plain hash.
+fn bound_root(root0: &[u8; 32], th: &[u8; 48]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    talkrypt_crypto::kdf::mac_kdf(root0, th, b"talkrypt-hs-root-v3", &mut out);
+    out
+}
+
+/// Onyx M-1: a key-confirmation tag over the transcript keyed by the bound root. A
+/// peer holding a different `root0` (wrong invite token / password / anon flag)
+/// derives a different `bound_root` and its tag fails to verify — so a credential
+/// mismatch fails the HANDSHAKE rather than silently registering a connected peer
+/// that only breaks at first decrypt (closes Onyx D-2). Keyed MAC via the standard
+/// `kdf::mac_kdf` (KMAC256 / HKDF-SHA384), `domain` as the customization label.
+fn confirm_mac(domain: &[u8], bound_root: &[u8; 32], th: &[u8; 48]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    talkrypt_crypto::kdf::mac_kdf(bound_root, th, domain, &mut out);
+    out
+}
+
+const MAC_RESP: &[u8] = b"talkrypt-hs-kc-resp-v3";
+const MAC_CONFIRM: &[u8] = b"talkrypt-hs-kc-confirm-v3";
 
 /// The full handshake transcript both parties sign over (SECURITY-AUDIT H-1). All
 /// fields are length-prefixed so no byte can migrate between adjacent fields, and
@@ -113,6 +163,7 @@ pub async fn initiate(
     let prekey = r.get_vec()?;
     let nonce_r = r.get_vec()?;
     let sig_r = r.get_vec()?;
+    let mac_r = r.get_vec()?; // M-1: responder key-confirmation tag
 
     // Verify the responder's signature over the FULL transcript (H-1): our identity
     // and nonce, its identity, the prekey, its nonce, and the suite. Binding all of
@@ -130,10 +181,25 @@ pub async fn initiate(
         .verify(&resp_transcript, &sig_r)
         .map_err(|_| CoreError::PeerAuthFailed)?;
 
-    let session = suite.begin_session(root0, &prekey)?;
+    // M-1: bind the session root to the transcript, and confirm the responder derived
+    // the SAME bound root (i.e. holds the same invite token / password / anon flag).
+    // A credential mismatch fails the handshake here, not at first decrypt (D-2).
+    let th = transcript_hash(&suite_id, identity.public(), &nonce_i, &peer_identity, &prekey, &nonce_r);
+    let br = bound_root(&root0, &th);
+    let expected_mac_r = confirm_mac(MAC_RESP, &br, &th);
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(mac_r.as_slice(), expected_mac_r.as_slice())) {
+        return Err(CoreError::PeerAuthFailed);
+    }
 
-    // → Confirm: sign the SAME full transcript (domain-separated tag), so the
-    // responder is bound to the identical view of the handshake (H-1).
+    // M-1 (Option A): begin the session under the BOUND root and obtain the
+    // commitment to our first ratchet message, which we sign in Confirm so the
+    // responder can reject a substituted first message.
+    let (session, first_commit) = suite.begin_session_bound(br, &prekey)?;
+
+    // → Confirm: sign the SAME full transcript (domain-separated tag) CONCATENATED
+    // with our first-message commitment, so the responder is bound to the identical
+    // handshake AND to our first ratchet message (H-1 + M-1). Also send the
+    // key-confirmation tag so the responder confirms the shared bound root.
     let confirm_transcript = handshake_transcript(
         T_CONFIRM,
         &suite_id,
@@ -143,9 +209,14 @@ pub async fn initiate(
         &prekey,
         &nonce_r,
     );
-    let sig_i = identity.sign(&confirm_transcript);
+    let mut signed = confirm_transcript;
+    signed.extend_from_slice(&first_commit);
+    let sig_i = identity.sign(&signed);
+    let mac_i = confirm_mac(MAC_CONFIRM, &br, &th);
     let mut w = Writer::new();
     w.put_bytes(&sig_i);
+    w.put_bytes(&first_commit);
+    w.put_bytes(&mac_i);
     stream.send_frame(&w.into_vec()).await?;
 
     Ok(HandshakeResult {
@@ -184,12 +255,19 @@ pub async fn respond(
     );
     let sig_r = identity.sign(&resp_transcript);
 
+    // M-1: bind the session root to the transcript and send our key-confirmation tag
+    // so the initiator can confirm we hold the same invite token / password / anon.
+    let th = transcript_hash(&suite_id, &peer_identity, &nonce_i, identity.public(), &prekey_pub, &nonce_r);
+    let br = bound_root(&root0, &th);
+    let mac_r = confirm_mac(MAC_RESP, &br, &th);
+
     // → Resp
     let mut w = Writer::new();
     w.put_bytes(&encode_identity(identity.public()));
     w.put_bytes(&prekey_pub);
     w.put_bytes(&nonce_r);
     w.put_bytes(&sig_r);
+    w.put_bytes(&mac_r);
     stream.send_frame(&w.into_vec()).await?;
 
     // ← Confirm: verify the initiator's signature over the SAME full transcript
@@ -197,6 +275,8 @@ pub async fn respond(
     let confirm = stream.recv_frame().await?;
     let mut r = Reader::new(&confirm);
     let sig_i = r.get_vec()?;
+    let first_commit = r.get_vec()?; // M-1 (Option A): signed first-message commitment
+    let mac_i = r.get_vec()?; // M-1: initiator key-confirmation tag
     let confirm_transcript = handshake_transcript(
         T_CONFIRM,
         &suite_id,
@@ -206,11 +286,24 @@ pub async fn respond(
         &prekey_pub,
         &nonce_r,
     );
+    // Verify the initiator's signature over the transcript CONCATENATED with its
+    // first-message commitment, binding both the handshake and the first ratchet
+    // message to the authenticated initiator (H-1 + M-1).
+    let mut signed = confirm_transcript;
+    signed.extend_from_slice(&first_commit);
     peer_identity
-        .verify(&confirm_transcript, &sig_i)
+        .verify(&signed, &sig_i)
         .map_err(|_| CoreError::PeerAuthFailed)?;
 
-    let session = suite.accept_session(root0, prekey_secret)?;
+    // M-1: confirm the initiator derived the SAME bound root (credential match, D-2).
+    let expected_mac_i = confirm_mac(MAC_CONFIRM, &br, &th);
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(mac_i.as_slice(), expected_mac_i.as_slice())) {
+        return Err(CoreError::PeerAuthFailed);
+    }
+
+    // M-1 (Option A): accept under the BOUND root, enforcing the signed commitment on
+    // the first received ratchet message so an on-path peer cannot substitute it.
+    let session = suite.accept_session_bound(br, prekey_secret, &first_commit)?;
 
     Ok(HandshakeResult {
         peer_identity,
@@ -302,9 +395,11 @@ mod tests {
         assert_ne!(split1, split2, "length-prefixing must prevent field-boundary confusion");
     }
 
+    /// Onyx M-1 / D-2: a mismatched invite-derived root (wrong token / password /
+    /// anon flag) now fails the HANDSHAKE via the key-confirmation MAC — not silently
+    /// at first decrypt. The initiator rejects the responder's confirmation tag.
     #[tokio::test]
-    async fn tampered_root_breaks_session() {
-        // Mismatched invite tokens -> different roots -> session won't decrypt.
+    async fn tampered_root_fails_handshake() {
         let reg = SuiteRegistry::with_defaults();
         let suite = reg.get(talkrypt_crypto::DEFAULT_SUITE_ID).unwrap();
 
@@ -319,22 +414,19 @@ mod tests {
         let sr = suite.clone();
         let it = tokio::spawn(async move {
             let mut s = at.dial(&"b".to_string()).await.unwrap();
-            let h = initiate(s.as_mut(), &id_a, si.as_ref(), [1u8; 32])
-                .await
-                .unwrap();
-            let mut sess = h.session;
-            sess.encrypt(b"hello").unwrap()
+            initiate(s.as_mut(), &id_a, si.as_ref(), [1u8; 32]).await
         });
         let rt = tokio::spawn(async move {
             let mut s = bl.accept().await.unwrap();
-            // Responder uses a DIFFERENT root.
-            let h = respond(s.as_mut(), &id_b, sr.as_ref(), [2u8; 32])
-                .await
-                .unwrap();
-            h.session
+            // Responder uses a DIFFERENT root -> different bound root -> its
+            // key-confirmation tag will not match the initiator's expectation.
+            respond(s.as_mut(), &id_b, sr.as_ref(), [2u8; 32]).await
         });
-        let ct = it.await.unwrap();
-        let mut bob = rt.await.unwrap();
-        assert!(bob.decrypt(&ct).is_err());
+        let ir = it.await.unwrap();
+        assert!(
+            matches!(ir, Err(CoreError::PeerAuthFailed)),
+            "mismatched root must fail the initiator handshake at key confirmation"
+        );
+        rt.abort(); // responder is left blocked waiting for a Confirm that never comes
     }
 }
