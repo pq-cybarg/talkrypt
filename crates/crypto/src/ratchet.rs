@@ -107,6 +107,23 @@ pub struct Session {
 
     /// Skipped message-key seeds, keyed by (sender ratchet pub bytes, n).
     skipped: BTreeMap<(Vec<u8>, u32), [u8; KEY_LEN]>,
+
+    /// Onyx M-1 (Option A): on a responder, the commitment the initiator SIGNED in
+    /// the handshake `Confirm` over its first ratchet message's key contribution
+    /// (`H(ratchet_pub ‖ ct)`). The responder enforces it on the FIRST receiving
+    /// ratchet step, so an on-path invite-holder cannot substitute its own first
+    /// message (and thereby key the "authenticated" session with itself). `None`
+    /// when unbound (legacy/soft path, or an initiator session). Cleared after the
+    /// first step so later ratchets are unaffected.
+    expected_first_commit: Option<Vec<u8>>,
+}
+
+/// The commitment the initiator signs in `Confirm` and the responder enforces on
+/// the first ratchet step: a length-extension-resistant hash of the first message's
+/// asymmetric key contribution (ratchet public ‖ KEM ciphertext). Domain-separated.
+pub fn first_message_commitment(ratchet_pub: &RatchetPublic, ct: &[u8]) -> Vec<u8> {
+    crate::hash::fingerprint::<48>(&[b"talkrypt-dr-first-commit-v1", &ratchet_pub.encode(), ct])
+        .to_vec()
 }
 
 /// Wipe the live symmetric secrets (root, both chain keys, and every cached
@@ -148,7 +165,22 @@ impl Session {
             recv_n: 0,
             need_send_ratchet: true,
             skipped: BTreeMap::new(),
+            expected_first_commit: None,
         }
+    }
+
+    /// Onyx M-1 (Option A): prime the initiator's first sending ratchet NOW (at
+    /// handshake time) so its key contribution is fixed, and return the commitment
+    /// the caller signs in `Confirm`. The first `encrypt()` reuses the primed step
+    /// (it does not re-ratchet while a send chain exists), so the committed value is
+    /// exactly what the first wire message carries. Initiator-only.
+    pub fn prime_initiator(&mut self) -> Result<Vec<u8>> {
+        self.ratchet_send()?;
+        let pubk = self
+            .self_ratchet_pub
+            .as_ref()
+            .ok_or(CryptoError::Malformed("primed ratchet has no public"))?;
+        Ok(first_message_commitment(pubk, &self.self_send_ct))
     }
 
     /// Responder session, holding the prekey whose public was advertised.
@@ -156,6 +188,17 @@ impl Session {
         root0: [u8; KEY_LEN],
         prekey_secret: RatchetSecret,
         prekey_public: RatchetPublic,
+    ) -> Session {
+        Self::responder_bound(root0, prekey_secret, prekey_public, None)
+    }
+
+    /// Responder session that, when `expected_first_commit` is `Some`, enforces the
+    /// initiator's signed first-message commitment (Onyx M-1, Option A).
+    pub fn responder_bound(
+        root0: [u8; KEY_LEN],
+        prekey_secret: RatchetSecret,
+        prekey_public: RatchetPublic,
+        expected_first_commit: Option<Vec<u8>>,
     ) -> Session {
         Session {
             profile: prekey_secret.profile(),
@@ -171,6 +214,7 @@ impl Session {
             recv_n: 0,
             need_send_ratchet: false,
             skipped: BTreeMap::new(),
+            expected_first_commit,
         }
     }
 
@@ -283,6 +327,20 @@ impl Session {
 
     /// Perform a receiving-side asymmetric ratchet step from a peer header.
     fn ratchet_recv(&mut self, header: &Header) -> Result<()> {
+        // Onyx M-1 (Option A): on the FIRST receiving step, enforce the initiator's
+        // handshake-signed commitment to its first message's key contribution. A
+        // substituted first message (e.g. by an on-path invite-holder) yields a
+        // different `H(ratchet_pub ‖ ct)` and is rejected here, before it can key the
+        // session. Consumed after the first step (later ratchets are unaffected).
+        if let Some(expected) = self.expected_first_commit.take() {
+            // Authentication-decision compare — constant-time by principle (R-4),
+            // even though both operands are public, fixed-length digests.
+            use subtle::ConstantTimeEq as _;
+            let got = first_message_commitment(&header.ratchet_pub, &header.ct);
+            if got.as_slice().ct_eq(expected.as_slice()).unwrap_u8() != 1 {
+                return Err(CryptoError::BadSignature);
+            }
+        }
         let self_r = self
             .self_ratchet
             .as_ref()
@@ -363,6 +421,48 @@ mod tests {
         assert_eq!(bob.decrypt(&ct).unwrap(), b"hello bob");
     }
 
+    /// Onyx M-1 (Option A): a responder bound to the initiator's signed first-message
+    /// commitment accepts the committed first message, and REJECTS a first message
+    /// from a different (substituted) initiator — the on-path key-substitution attack.
+    #[test]
+    fn m1_responder_enforces_first_message_commitment() {
+        let profile = KemProfile::pq_pure();
+        let root0 = [42u8; KEY_LEN];
+        let (prekey_secret, prekey_public) = RatchetSecret::generate(profile);
+
+        // Genuine initiator primes its first send ratchet and yields the commitment
+        // the handshake would sign.
+        let mut alice = Session::initiator(root0, prekey_public.clone());
+        let commit = alice.prime_initiator().unwrap();
+
+        // An on-path attacker (also an invite holder: same root0, same public prekey)
+        // builds its OWN first message to the responder.
+        let mut mallory = Session::initiator(root0, prekey_public.clone());
+        let _ = mallory.prime_initiator().unwrap();
+        let forged_first = mallory.encrypt(b"attacker-keyed").unwrap();
+
+        // The responder bound to Alice's commitment rejects Mallory's first message.
+        let mut bob = Session::responder_bound(
+            root0,
+            prekey_secret,
+            prekey_public,
+            Some(commit.clone()),
+        );
+        assert!(
+            bob.decrypt(&forged_first).is_err(),
+            "responder accepted an uncommitted (substituted) first message (M-1 regression)"
+        );
+
+        // A fresh responder bound to the SAME commitment accepts Alice's real first
+        // message and converges.
+        let (ps2, pp2) = RatchetSecret::generate(profile);
+        let mut alice2 = Session::initiator(root0, pp2.clone());
+        let commit2 = alice2.prime_initiator().unwrap();
+        let mut bob2 = Session::responder_bound(root0, ps2, pp2, Some(commit2));
+        let real_first = alice2.encrypt(b"hello bob").unwrap();
+        assert_eq!(bob2.decrypt(&real_first).unwrap(), b"hello bob");
+    }
+
     /// Miri-verified: `Session::drop` actually zeroes its `root` (the session's
     /// most sensitive symmetric field). Built with synthetic secrets and no
     /// ratchet keys so it runs under Miri without PQ keygen. SECURITY-AUDIT F-3.
@@ -382,6 +482,7 @@ mod tests {
             recv_n: 0,
             need_send_ratchet: false,
             skipped: BTreeMap::new(),
+            expected_first_commit: None,
         };
         unsafe {
             crate::assert_drop_zeroes(session, core::mem::offset_of!(Session, root), KEY_LEN);

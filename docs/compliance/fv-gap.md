@@ -27,7 +27,7 @@ covers the gap (a differential test, a fuzz target, a KAT, or code review).
 | `GroupAuth.fst` | per-sender group-message authentication (G1) | abstract signatures | EasyCrypt `GroupAuthQROM.ec`; `treekem_parser` fuzz |
 | `IdentityChain.fst` | identity-chain verification soundness (no forged cert accepted) | abstract cert/sig model; does not model the nested-heap chain decoder | `identity_chain` + `signed_claim` fuzz; `DecodeTotality.fst` for the decoder |
 | `RatchetFS.fst` | Double Ratchet forward secrecy & post-compromise security | abstract KDF chain | EasyCrypt `ConfidentialityQROM.ec`; `ratchet_header` fuzz |
-| `Handshake.fst` | handshake initiator/responder agreement | abstract Noise/KEM | KATs; `kdf` tests |
+| `Handshake.fst` | handshake initiator/responder agreement | abstract Noise/KEM; **Onyx M-1 gap (below)** | KATs; `kdf` tests; `tampered_root_fails_handshake`, `m1_responder_enforces_first_message_commitment` |
 | `TreeKemKS.fst` | TreeKEM key-schedule PCS/FS | abstract tree + KDF | `treekem_parser` fuzz; treekem tests |
 | `DecodeTotality.fst` | the flat store-and-forward decoders are total (never panic/diverge) on arbitrary input | models the flat grammar, not the Rust byte reader directly | the proptest differential harness (`linkage_fv`) binds the F* grammar to the literal Rust decoders; Kani proves the Rust decoders in isolation |
 
@@ -77,6 +77,21 @@ specific gaps are named here so no reader over-reads the IND-CCA checkmark:
 Authentication coverage is NOT subject to these: `GroupAuthQROM.ec` models the real
 `decrypt_verified` acceptance function branch-for-branch and reduces tightly to
 ML-DSA-87 EUF-CMA-QROM.
+
+### Onyx M-1 — handshake v3 (impl ahead of the F* model)
+
+The handshake was hardened (Onyx M-1, Option A) to **(1)** bind the session root to a
+hash of the full transcript (`bound_root`), **(2)** add a key-confirmation MAC in
+Resp/Confirm so a mismatched invite-derived root fails the handshake itself, and
+**(3)** have the initiator sign a commitment to its first ratchet message's KEM
+contribution in `Confirm`, which the responder enforces on first receipt
+(`ratchet::Session::prime_initiator` / `responder_bound`; suite `*_bound` methods).
+This closes the gap Onyx flagged — the session key is now bound to the signed
+handshake and the first KEM contribution is authenticated, so an on-path invite
+holder can no longer substitute the first message to key the "authenticated" session
+with itself. `formal/Handshake.fst` still models the pre-v3 abstract agreement; a
+refresh to assert the transcript-bound root + first-message commitment is tracked FV
+work (the new properties are meanwhile covered by the Rust tests named above).
 
 ## Finding
 
