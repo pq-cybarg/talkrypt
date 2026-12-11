@@ -65,12 +65,17 @@ impl std::fmt::Debug for ChannelPassword {
 /// meaningful increase on every target (the `desktop` 256 MiB preset would OOM a
 /// mobile join). This changes the derived root for password-gated channels, so both
 /// sides must run a build with the same cost — a clean flag day on the pre-1.0 rc
-/// line (password invites are out-of-band and rare). The password resists OUTSIDERS
-/// strongly; an invite-holder who also wants the password still faces this Argon2
-/// cost per guess, and with the M-1 key-confirmation handshake a passive invite-holder
-/// no longer gets a free offline oracle from the first ratchet message. A PQ-PAKE
-/// (which would remove the offline-guess surface entirely) is tracked future work —
-/// PQ PAKEs are still maturing.
+/// line (password invites are out-of-band and rare).
+///
+/// SCOPE (honest): this folds the password into the root via a memory-hard KDF; it is
+/// NOT a PAKE. It resists OUTSIDERS strongly (a non-invite-holder lacks the token and
+/// transcript). But an INVITE-HOLDER who captures a password-gated handshake can still
+/// mount an OFFLINE dictionary attack — any value deterministically derived from the
+/// password (the root, and hence the M-1 key-confirmation MAC) is offline-testable —
+/// bounded only by this Argon2 cost (~64 MiB/guess). Removing the offline surface
+/// requires a true PAKE (no password-derived value is offline-checkable); a PQ-PAKE
+/// (OCAKE/OQUAKE-family, ML-KEM + an ideal cipher over Kemeleon-encoded keys) is
+/// tracked and gated on a vetted implementation — see docs/plans/0008-pq-pake.md.
 fn argon2id_key(password: &[u8], salt: &[u8]) -> [u8; 32] {
     use argon2::{Algorithm, Argon2, Params, Version};
     let params = Params::new(65_536, 3, 1, Some(32)).expect("valid argon2 params");
