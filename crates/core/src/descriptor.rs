@@ -56,12 +56,24 @@ impl std::fmt::Debug for ChannelPassword {
     }
 }
 
-/// Argon2id (m=19 MiB, t=2, p=1) of a password under a salt → 32-byte key. This
-/// is the memory-hard work factor that makes a weak channel password costly to
-/// brute-force even if the invite token leaks.
+/// Argon2id of a channel password under a salt → 32-byte key. The memory-hard work
+/// factor is what makes a weak channel password costly to brute-force if the invite
+/// token leaks.
+///
+/// Onyx L-1: raised from the old 19 MiB / 2-pass cost to **64 MiB / 3 passes** — the
+/// project's `mobile` seal preset (`seal::Kdf::mobile`), chosen so the cost is a
+/// meaningful increase on every target (the `desktop` 256 MiB preset would OOM a
+/// mobile join). This changes the derived root for password-gated channels, so both
+/// sides must run a build with the same cost — a clean flag day on the pre-1.0 rc
+/// line (password invites are out-of-band and rare). The password resists OUTSIDERS
+/// strongly; an invite-holder who also wants the password still faces this Argon2
+/// cost per guess, and with the M-1 key-confirmation handshake a passive invite-holder
+/// no longer gets a free offline oracle from the first ratchet message. A PQ-PAKE
+/// (which would remove the offline-guess surface entirely) is tracked future work —
+/// PQ PAKEs are still maturing.
 fn argon2id_key(password: &[u8], salt: &[u8]) -> [u8; 32] {
     use argon2::{Algorithm, Argon2, Params, Version};
-    let params = Params::new(19_456, 2, 1, Some(32)).expect("valid argon2 params");
+    let params = Params::new(65_536, 3, 1, Some(32)).expect("valid argon2 params");
     let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; 32];
     a.hash_password_into(password, salt, &mut out)

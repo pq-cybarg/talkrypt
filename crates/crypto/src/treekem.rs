@@ -1531,10 +1531,17 @@ impl TreeKemGroup {
     /// Adopt the committer's new path public keys, decrypt the path secret at
     /// the level where our path meets theirs, and chain to the root secret.
     fn process_update_path(&mut self, commit: &Commit) -> Result<Secret> {
+        // Onyx L-2: the committer's advertised node publics (`pub_updates`) MUST lie
+        // on the commit's own direct path — a published key for an off-path node has
+        // no legitimate meaning and would let a malicious committer scribble arbitrary
+        // tree state. Reject any off-path update before trusting it.
+        let path = &commit.path;
         for (node, pubk) in &commit.pub_updates {
+            if !path.contains(node) {
+                return Err(CryptoError::Malformed("pub_update for an off-path node"));
+            }
             self.public.insert(*node, pubk.clone());
         }
-        let path = &commit.path;
         for i in 1..path.len() {
             let copath = path[i - 1].sibling();
             // Which resolution node of the copath do we hold a secret for?
@@ -1548,9 +1555,16 @@ impl TreeKemGroup {
                         .map(|(_, _, b)| b)
                         .ok_or(CryptoError::Malformed("no ciphertext for held target"))?;
                     let mut ps = open_secret(&rsecret, blob)?;
+                    // Onyx L-2 (MLS RFC 9420 §7.5): re-derive each node's PUBLIC key
+                    // from the path secret we just decrypted and check it equals the
+                    // committer's published public for that node. A committer that
+                    // hands different members inconsistent trees (silent partition) is
+                    // caught here, before the divergent secret is adopted.
+                    self.verify_node_public(path[i], &ps)?;
                     self.secrets.insert(path[i], ps);
                     for node in &path[i + 1..] {
                         ps = derive_parent_secret(&ps);
+                        self.verify_node_public(*node, &ps)?;
                         self.secrets.insert(*node, ps);
                     }
                     return Ok(derive_commit_secret(&ps));
@@ -1558,6 +1572,21 @@ impl TreeKemGroup {
             }
         }
         Err(CryptoError::Malformed("no common ancestor with committer"))
+    }
+
+    /// Onyx L-2: derive the ratchet public from a path secret and require it to match
+    /// the committer's advertised public for `node` (when one was published). A
+    /// blank/unpublished node (e.g. a not-yet-occupied slot) imposes no constraint.
+    fn verify_node_public(&self, node: Node, secret: &Secret) -> Result<()> {
+        if let Some(advertised) = self.public.get(&node) {
+            let (_, derived) = RatchetSecret::derive_deterministic(self.profile, secret);
+            if &derived != advertised {
+                return Err(CryptoError::Malformed(
+                    "path secret does not match the committer's published node key",
+                ));
+            }
+        }
+        Ok(())
     }
 
     // ---- epoch messaging ----
@@ -2266,6 +2295,40 @@ mod tests {
         let kp2 = LeafKeyPair::generate_with(host.profile());
         let (_l2, _c2, good) = host.add(&kp2.key_package()).unwrap();
         assert!(TreeKemGroup::join_with_welcome(&kp2, &good, Some(&real_anchor)).is_ok());
+    }
+
+    /// Onyx L-2: a receiving member rejects a commit whose PUBLISHED node key does not
+    /// match the path secret it decrypts (a malicious/buggy committer handing an
+    /// inconsistent tree). Exercised directly against `process_update_path` because
+    /// the signature check (`apply_commit_with`) would otherwise reject the tampered
+    /// body first — here we isolate the MLS §7.5 consistency check itself.
+    #[test]
+    fn l2_rejects_inconsistent_published_node_key() {
+        let mut host = TreeKemGroup::create();
+        let profile = host.profile();
+        let anchor = host.my_leaf_sig_public().unwrap();
+
+        // Bring a real member (m1) into the group.
+        let kp1 = LeafKeyPair::generate_with(profile);
+        let (_l1, _c1, w1) = host.add(&kp1.key_package()).unwrap();
+        let mut m1 = TreeKemGroup::join_with_welcome(&kp1, &w1, Some(&anchor)).unwrap();
+
+        // Host commits a second add; m1 (an existing member) must process it.
+        let kp2 = LeafKeyPair::generate_with(profile);
+        let (_l2, mut c2, _w2) = host.add(&kp2.key_package()).unwrap();
+
+        // Corrupt every PUBLISHED non-leaf path key so it disagrees with the path
+        // secret m1 will decrypt — the derived-public check must reject it.
+        let (_bogus_secret, bogus_pub) = RatchetSecret::generate(profile);
+        for (node, pubk) in c2.pub_updates.iter_mut() {
+            if node.span > 1 {
+                *pubk = bogus_pub.clone();
+            }
+        }
+        assert!(
+            m1.process_update_path(&c2).is_err(),
+            "receiver accepted a commit with an inconsistent published node key (L-2 regression)"
+        );
     }
 
     #[test]
