@@ -10962,6 +10962,7 @@ version = "1.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "aws-lc-rs",
+ "crypto-bigint",
  "hkdf 0.12.4",
  "libc",
  "ml-dsa",

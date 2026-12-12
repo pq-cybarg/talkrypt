@@ -28,6 +28,10 @@ pub mod hash;
 pub mod hybrid;
 pub mod identity;
 pub mod kdf;
+/// Experimental (feature `pq-pake`): Kemeleon uniform encoding of ML-KEM keys for the
+/// OQUAKE+ PQ-PAKE channel-password mode. Off by default; see docs/plans/0008-pq-pake.md.
+#[cfg(feature = "pq-pake")]
+pub mod kemeleon;
 pub mod mem;
 pub mod mls;
 pub mod noise;
