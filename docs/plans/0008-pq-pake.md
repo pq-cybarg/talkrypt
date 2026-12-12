@@ -98,3 +98,32 @@ formal proofs.** Operator's directive, with these constraints:
 Until increment 4 lands, the default password mode stays Argon2id (64 MiB/t3) with the
 honest L-1 documentation (offline-guessable by an invite-holder, bounded by the Argon2
 cost). This plan file is the standing tracker.
+
+## Kemeleon spec (locked from draft-irtf-cfrg-kemeleon + draft-vos-cfrg-pqpake)
+
+Constants: `q = 3329`, `n = 256`, `k = 4` (ML-KEM-1024), `b = ceil(n·log2 q) = 2996`.
+OQUAKE+ uses statistical-distance parameter **`t = 132`** (tighter than Kemeleon's own
+t=76), so the per-polynomial target size is `2^(b+t) = 2^3128` → **391 bytes/poly**;
+`Npk = k·391 + 32(ρ) = 1596`. Only the **encapsulation key** is Kemeleon-encoded;
+**ciphertexts are NOT** (they stay the standard 1568 bytes for ML-KEM-1024).
+
+`VectorEncode(a)`  (a = 256 coefficients in [0,q), a[1] least significant):
+```
+r = 0
+for i in 1..=n:  r += q^(i-1) * a[i]          # mixed-radix, base q
+m = uniform in [0, floor((2^(b+t) - r) / q^n)] # randomized, NON-rejection, secret m
+r = r + m * q^n
+return r as a (b+t)/8 = 391-byte little-endian string
+```
+`VectorDecode(r)`:  `r = r mod q^n; for i in 1..=n { a[i] = r mod q; r = r / q }`.
+
+`EncodeEk((t,ρ))` = `VectorEncode(t[0]) ‖ … ‖ VectorEncode(t[k-1]) ‖ ρ`; `DecodeEk`
+splits k fixed 391-byte blocks + 32-byte ρ and `VectorDecode`s each. The ML-KEM-1024
+ek from `ml-kem`'s `as_bytes()` is `byteEncode_12(t)` (4×384 B) ‖ ρ (32 B); the 12-bit
+little-endian coefficient (un)packing is the input to `VectorEncode`.
+
+Implementation notes: big-integer arithmetic over ~3136-bit values uses **crypto-bigint**
+(RustCrypto, constant-time, fixed-size `Uint`) — NOT num-bigint (variable-time). `m` is
+drawn from the health-gated secure RNG over the computed range and MUST stay secret
+(it is the encoding's hiding randomness). Appendix E of draft-vos provides KATs
+(`kemeleon_m` per polynomial) to pin against once implemented.

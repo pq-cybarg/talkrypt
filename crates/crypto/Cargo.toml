@@ -24,6 +24,11 @@ thiserror.workspace = true
 # Optional FIPS-validatable AEAD/hash backend (enabled by the `fips` feature).
 aws-lc-rs = { version = "1", optional = true }
 
+# Optional: constant-time fixed-size big integers for the experimental OQUAKE+
+# PQ-PAKE (Kemeleon encoding of ML-KEM keys). RustCrypto, the patched >=0.7.6 line
+# (NOT the RUSTSEC-2026-0387 0.5.x). Enabled only by the `pq-pake` feature.
+crypto-bigint = { version = "0.7.10", optional = true, default-features = false }
+
 # Memory-hardening syscalls (mlock/munlock, madvise(DONTDUMP), prctl, setrlimit)
 # for RAM-capture mitigation. Unix only; on other targets the hardening calls
 # compile to no-ops. (SECURITY-AUDIT R-8.)
@@ -40,6 +45,11 @@ fips = ["dep:aws-lc-rs"]
 # Use SHA-2 (SHA-384) for the KDF/fingerprint instead of the default SHA3-384,
 # for strict CNSA 2.0 hash alignment.
 cnsa-sha2 = []
+# EXPERIMENTAL, OFF BY DEFAULT: the OQUAKE+ PQ-PAKE channel-password mode (Onyx L-1
+# true fix, plan 0008). Pulls crypto-bigint for Kemeleon encoding of ML-KEM keys.
+# Additive — the default Argon2id password mode is unchanged and the known stable
+# state builds without this. Not externally audited; see docs/plans/0008-pq-pake.md.
+pq-pake = ["dep:crypto-bigint"]
 # Expose thin wrappers around crate-private wire decoders (`Header`,
 # `BeaconBody`) so the out-of-tree `fuzz/` crate can exercise them. Off by
 # default; carries no behavior and nothing else depends on it. (SECURITY-AUDIT R-6.)

@@ -51,3 +51,7 @@ jobs:
         run: cargo test --workspace --locked --no-run
       - name: Run workspace tests
         run: cargo test --workspace --locked
+      - name: Run experimental pq-pake crypto tests
+        # The OQUAKE+ PQ-PAKE path (plan 0008) is off by default; exercise it here so the
+        # experimental crypto (Kemeleon encoding, etc.) does not silently rot.
+        run: cargo test -p talkrypt-crypto --features pq-pake --locked
