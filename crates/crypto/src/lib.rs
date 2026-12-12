@@ -33,6 +33,10 @@ pub mod kdf;
 #[cfg(feature = "pq-pake")]
 pub mod kemeleon;
 pub mod mem;
+/// Experimental (feature `pq-pake`): OQUAKE+ ideal-cipher EKE over the Kemeleon
+/// encoding (plan 0008). Off by default; builds on [`kemeleon`].
+#[cfg(feature = "pq-pake")]
+pub mod oquake;
 pub mod mls;
 pub mod noise;
 pub mod ratchet;
