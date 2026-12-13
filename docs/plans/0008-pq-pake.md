@@ -88,7 +88,7 @@ formal proofs.** Operator's directive, with these constraints:
    encode/decode), with round-trip + statistical-uniformity tests and a fuzz target.
 2. **Ideal-cipher EKE step** (Feistel over the Kemeleon encoding) — the password-
    encryption of the KEM public key / ciphertext.
-3. **OQUAKE+ flow** integrated as an optional handshake password mode (3-message,
+3. [DONE] **OQUAKE+ flow** integrated as an optional handshake password mode (3-message,
    key-confirmation both ways — composes with the existing M-1 confirmation).
 4. **Descriptor password-mode selector** (v9): `Argon2Fold` (default, legacy) vs
    `OquakePlus`; `pq-pake` feature gates the latter. Preserves v8 behavior.

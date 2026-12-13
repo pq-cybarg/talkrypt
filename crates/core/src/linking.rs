@@ -262,6 +262,7 @@ impl LinkHost {
                         &device_identity,
                         suite.as_ref(),
                         root0,
+                        None, // device-linking is not a channel-password context
                     )
                     .await;
                     let Ok(hs) = hs else { continue };
@@ -377,6 +378,7 @@ impl LinkClient {
             device_identity,
             suite.as_ref(),
             descriptor.derive_root(),
+            None, // device-linking is not a channel-password context
         )
         .await?;
         let mut session = hs.session;

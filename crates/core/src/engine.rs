@@ -2062,11 +2062,20 @@ impl Core {
         let mut listener = listener;
         tokio::spawn(async move {
             while let Ok(mut stream) = listener.accept().await {
+                // OQUAKE+ (plan 0008): a password-gated OquakePlus channel authenticates
+                // the password via the PAKE in the handshake; `None` otherwise.
+                #[cfg(feature = "pq-pake")]
+                let pake = inner.descriptor.oquake_prk();
+                #[cfg(feature = "pq-pake")]
+                let pake_ref = pake.as_deref().map(|k| k.as_slice());
+                #[cfg(not(feature = "pq-pake"))]
+                let pake_ref: Option<&[u8]> = None;
                 let hs = handshake::respond(
                     stream.as_mut(),
                     &inner.identity,
                     inner.suite.as_ref(),
                     inner.root0,
+                    pake_ref,
                 )
                 .await;
                 match hs {
@@ -2101,6 +2110,13 @@ impl Core {
         )
         .await
         .map_err(|_| crate::error::CoreError::Handshake("dial timed out"))??;
+        // OQUAKE+ (plan 0008): supply the PAKE prk for an OquakePlus password channel.
+        #[cfg(feature = "pq-pake")]
+        let pake = self.inner.descriptor.oquake_prk();
+        #[cfg(feature = "pq-pake")]
+        let pake_ref = pake.as_deref().map(|k| k.as_slice());
+        #[cfg(not(feature = "pq-pake"))]
+        let pake_ref: Option<&[u8]> = None;
         let hs = tokio::time::timeout(
             CONNECT_TIMEOUT,
             handshake::initiate(
@@ -2108,6 +2124,7 @@ impl Core {
                 &self.inner.identity,
                 self.inner.suite.as_ref(),
                 self.inner.root0,
+                pake_ref,
             ),
         )
         .await
@@ -10168,6 +10185,7 @@ mod tests {
                 &identity,
                 relay_suite.as_ref(),
                 root0,
+                None,
             )
             .await
             .unwrap();
@@ -10253,7 +10271,7 @@ mod tests {
         tokio::spawn(async move {
             let mut stream = listener.accept().await.unwrap();
             let identity = IdentityKeyPair::generate();
-            let hs = crate::handshake::respond(stream.as_mut(), &identity, relay_suite.as_ref(), root0)
+            let hs = crate::handshake::respond(stream.as_mut(), &identity, relay_suite.as_ref(), root0, None)
                 .await
                 .unwrap();
             let mut session = hs.session;
