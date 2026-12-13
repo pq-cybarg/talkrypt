@@ -44,6 +44,20 @@ pub struct PromotionMeta {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChannelPassword(String);
 
+/// How an out-of-band channel password authenticates a join (Onyx L-1 / plan 0008).
+/// Runtime-only — paired with [`ChannelPassword`] out of band, never encoded into the
+/// invite (so there is no on-wire downgrade vector and the v8 format is unchanged).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PasswordMode {
+    /// DEFAULT, stable: fold Argon2id(password) into the session root. Strong against
+    /// outsiders, but an invite-holder can offline-guess at the Argon2 cost (L-1).
+    #[default]
+    Argon2Fold,
+    /// EXPERIMENTAL (feature `pq-pake`): run the OQUAKE+ PQ-PAKE so NO password-derived
+    /// value is offline-testable. Removes the offline oracle; see docs/plans/0008-pq-pake.md.
+    OquakePlus,
+}
+
 impl ChannelPassword {
     pub fn new(password: impl Into<String>) -> Self {
         ChannelPassword(password.into())
@@ -207,6 +221,10 @@ pub struct ChatDescriptor {
     /// via Argon2id, so both the invite token *and* the password are required to
     /// join (a password-gated channel). Set it on both sides out of band.
     pub password: Option<ChannelPassword>,
+    /// How [`Self::password`] authenticates (Onyx L-1 / plan 0008). **In-memory only —
+    /// never encoded into the invite URI**, paired with the password out of band.
+    /// Defaults to [`PasswordMode::Argon2Fold`] (the stable, legacy fold).
+    pub password_mode: PasswordMode,
 }
 
 impl ChatDescriptor {
@@ -240,6 +258,7 @@ impl ChatDescriptor {
             require_anon: false,
             host_committer_key: None,
             password: None,
+            password_mode: PasswordMode::default(),
         }
     }
 
@@ -261,6 +280,34 @@ impl ChatDescriptor {
     pub fn with_password(mut self, password: Option<ChannelPassword>) -> Self {
         self.password = password;
         self
+    }
+
+    /// Select how the channel password authenticates (Onyx L-1 / plan 0008). Chainable;
+    /// set out of band on both sides alongside the password. Defaults to
+    /// [`PasswordMode::Argon2Fold`].
+    pub fn with_password_mode(mut self, mode: PasswordMode) -> Self {
+        self.password_mode = mode;
+        self
+    }
+
+    /// EXPERIMENTAL (feature `pq-pake`): derive the OQUAKE+ password-derived key `prk`
+    /// from the channel password via the memory-hard [`argon2id_key`] KSF, bound to the
+    /// invite token (so the same password in different chats yields unlinkable prks).
+    /// Returns `None` if there is no password or the mode is not [`PasswordMode::OquakePlus`].
+    /// The caller feeds this into `talkrypt_crypto::oquake` to run the PAKE; it never
+    /// touches the session root, so no password-derived value is offline-testable.
+    #[cfg(feature = "pq-pake")]
+    pub fn oquake_prk(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        if self.password_mode != PasswordMode::OquakePlus {
+            return None;
+        }
+        let pw = self.password.as_ref()?;
+        // Domain-separate from the Argon2Fold root derivation by salting with a label
+        // alongside the invite token.
+        let mut salt = Vec::with_capacity(self.invite_token.len() + 16);
+        salt.extend_from_slice(&self.invite_token);
+        salt.extend_from_slice(b"oquake-prk-v1");
+        Some(zeroize::Zeroizing::new(argon2id_key(pw.0.as_bytes(), &salt)))
     }
 
     /// The effective suite id: the stated one, or the protocol default
@@ -526,6 +573,7 @@ impl ChatDescriptor {
             host_committer_key,
             // The password is out-of-band; a parsed invite never carries it.
             password: None,
+            password_mode: PasswordMode::default(),
         })
     }
 
@@ -634,6 +682,38 @@ mod tests {
     }
 
     #[test]
+    fn password_mode_defaults_to_argon2_fold_and_is_runtime_only() {
+        let d = sample().with_password(Some(ChannelPassword::new("pw")));
+        assert_eq!(d.password_mode, PasswordMode::Argon2Fold);
+        // The mode is never encoded, so selecting OquakePlus does not change the wire
+        // bytes — the v8 known-stable state is preserved.
+        let oq = d.clone().with_password_mode(PasswordMode::OquakePlus);
+        assert_eq!(d.encode_bytes(), oq.encode_bytes());
+    }
+
+    #[cfg(feature = "pq-pake")]
+    #[test]
+    fn oquake_prk_only_in_oquake_mode_and_binds_token() {
+        let base = sample().with_password(Some(ChannelPassword::new("hunter2")));
+        // Argon2Fold (default) and no-password both yield no prk.
+        assert!(base.oquake_prk().is_none());
+        assert!(sample().with_password_mode(PasswordMode::OquakePlus).oquake_prk().is_none());
+
+        let a = base.clone().with_password_mode(PasswordMode::OquakePlus);
+        let prk_a = a.oquake_prk().expect("prk in OquakePlus with a password");
+        // Deterministic for the same (password, token, mode).
+        let prk_a2 = a.clone().oquake_prk().unwrap();
+        assert_eq!(*prk_a, *prk_a2);
+        // Different invite token → unlinkable prk.
+        let mut b = a.clone();
+        b.invite_token = vec![0x5Au8; 32];
+        assert_ne!(*prk_a, *b.oquake_prk().unwrap());
+        // A wrong password yields a different prk.
+        let wrong = a.with_password(Some(ChannelPassword::new("nope")));
+        assert_ne!(*prk_a, *wrong.with_password_mode(PasswordMode::OquakePlus).oquake_prk().unwrap());
+    }
+
+    #[test]
     fn f25_require_anon_binds_the_root_and_round_trips() {
         let base = sample();
         let anon = base.clone().with_require_anon(true);
@@ -716,6 +796,7 @@ mod kat {
             require_anon: false,
             host_committer_key: None,
             password: None,
+            password_mode: PasswordMode::default(),
         };
         assert_eq!(
             d.to_uri(),
@@ -750,6 +831,7 @@ mod kat {
             require_anon: false,
             host_committer_key: None,
             password: None,
+            password_mode: PasswordMode::default(),
         };
         let back = ChatDescriptor::from_uri(&d.to_uri()).unwrap();
         assert_eq!(back.name_trust_policy, NameTrustPolicy::WarnOnCollision);

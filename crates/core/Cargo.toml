@@ -40,6 +40,10 @@ unicode-normalization = "0.1"
 # NEW seals. Callers may also pass an explicit platform preset per seal.
 default = []
 kdf-pbkdf2 = []
+# EXPERIMENTAL, off by default: the OQUAKE+ PQ-PAKE channel-password mode (plan 0008,
+# Onyx L-1 true fix). Enables the crypto crate's pq-pake primitives. The default
+# Argon2id password fold is unchanged; the known stable state builds without this.
+pq-pake = ["talkrypt-crypto/pq-pake"]
 # Exposes the crate-private wire decoders (the engine `Frame` codec, tags 0-23)
 # to the `fuzz/` package ONLY, so an attacker-reachable, pre-authentication parser
 # gets a libfuzzer target (CLAUDE.md: every attacker-reachable decoder gets one).
