@@ -180,7 +180,7 @@ impl RegistryServer {
             while let Ok(mut stream) = listener.accept().await {
                 let identity = IdentityKeyPair::from_secret_bytes(id_seed);
                 let hs =
-                    handshake::respond(stream.as_mut(), &identity, suite.as_ref(), root0).await;
+                    handshake::respond(stream.as_mut(), &identity, suite.as_ref(), root0, None).await;
                 let Ok(hs) = hs else { continue };
                 tokio::spawn(serve_loop(store.clone(), stream, hs.session));
             }
@@ -271,7 +271,7 @@ impl RegistryClient {
     ) -> Result<RegistryClient> {
         let mut stream = transport.dial(&endpoint.to_string()).await?;
         let hs =
-            handshake::initiate(stream.as_mut(), identity, suite.as_ref(), descriptor.derive_root())
+            handshake::initiate(stream.as_mut(), identity, suite.as_ref(), descriptor.derive_root(), None)
                 .await?;
         Ok(RegistryClient {
             stream,

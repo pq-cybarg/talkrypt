@@ -359,6 +359,13 @@ impl ChatDescriptor {
             talkrypt_crypto::kdf::mac_kdf(&base, ANON_ROOT_SALT, b"require-anon", &mut a);
             base = a;
         }
+        // OquakePlus (plan 0008): the password authenticates via the OQUAKE+ PAKE in the
+        // handshake, NOT by folding into the root — so an OquakePlus channel's root is the
+        // token/anon base, carrying NO offline-testable password material. The PAKE key is
+        // mixed into the session root inside the handshake instead.
+        if self.password_mode == PasswordMode::OquakePlus {
+            return base;
+        }
         match &self.password {
             // Unprotected channel: the invite token alone derives the root.
             None => base,

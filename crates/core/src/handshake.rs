@@ -80,6 +80,29 @@ fn confirm_mac(domain: &[u8], bound_root: &[u8; 32], th: &[u8; 48]) -> [u8; 48] 
 const MAC_RESP: &[u8] = b"talkrypt-hs-kc-resp-v3";
 const MAC_CONFIRM: &[u8] = b"talkrypt-hs-kc-confirm-v3";
 
+/// An OQUAKE+ password-gated handshake MUST NOT run without the `pq-pake` build — an
+/// `OquakePlus` channel's root deliberately omits the Argon2 password fold, so falling
+/// through to the non-PAKE handshake would create a password-unbound channel. Fail
+/// closed instead (Onyx L-1 / plan 0008).
+fn reject_pake_without_feature(pake_prk: Option<&[u8]>) -> Result<()> {
+    #[cfg(not(feature = "pq-pake"))]
+    if pake_prk.is_some() {
+        return Err(CoreError::PeerAuthFailed);
+    }
+    let _ = pake_prk;
+    Ok(())
+}
+
+/// OQUAKE+: mix the PAKE shared key into the transcript-bound session root. Both sides
+/// run the identical derivation, so they agree iff the PAKE (and thus the password)
+/// agreed. Uses the house keyed KDF (KMAC256 / HKDF-SHA384).
+#[cfg(feature = "pq-pake")]
+fn mix_pake_root(br: &[u8; 32], sk: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    talkrypt_crypto::kdf::mac_kdf(br, sk, b"talkrypt-oquake-root-mix-v1", &mut out);
+    out
+}
+
 /// The full handshake transcript both parties sign over (SECURITY-AUDIT H-1). All
 /// fields are length-prefixed so no byte can migrate between adjacent fields, and
 /// the `tag` domain-separates the responder's vs. the initiator's signature. Both
@@ -146,14 +169,30 @@ pub async fn initiate(
     identity: &IdentityKeyPair,
     suite: &dyn CryptoSuite,
     root0: [u8; 32],
+    pake_prk: Option<&[u8]>,
 ) -> Result<HandshakeResult> {
+    reject_pake_without_feature(pake_prk)?;
     let suite_id = suite.descriptor().id;
     let nonce_i = random_nonce();
+
+    // OQUAKE+ (plan 0008, feature pq-pake): for a password-gated OquakePlus channel the
+    // password authenticates via the PAKE, NOT the session root — so the three OQUAKE+
+    // messages ride the three handshake flights (msg1→Init, msg2→Resp, msg3→Confirm) and
+    // the derived key is mixed into the bound root. `pake_prk` is the KSF output.
+    #[cfg(feature = "pq-pake")]
+    let mut pake_client: Option<talkrypt_crypto::oquake::OquakeClient> = None;
 
     // → Init
     let mut w = Writer::new();
     w.put_bytes(&encode_identity(identity.public()));
     w.put_bytes(&nonce_i);
+    #[cfg(feature = "pq-pake")]
+    if let Some(prk) = pake_prk {
+        let (client, msg1) = talkrypt_crypto::oquake::client_init(prk)
+            .map_err(|_| CoreError::PeerAuthFailed)?;
+        pake_client = Some(client);
+        w.put_bytes(&msg1);
+    }
     stream.send_frame(&w.into_vec()).await?;
 
     // ← Resp
@@ -164,6 +203,8 @@ pub async fn initiate(
     let nonce_r = r.get_vec()?;
     let sig_r = r.get_vec()?;
     let mac_r = r.get_vec()?; // M-1: responder key-confirmation tag
+    #[cfg(feature = "pq-pake")]
+    let pake_msg2 = if pake_prk.is_some() { Some(r.get_vec()?) } else { None };
 
     // Verify the responder's signature over the FULL transcript (H-1): our identity
     // and nonce, its identity, the prekey, its nonce, and the suite. Binding all of
@@ -191,10 +232,27 @@ pub async fn initiate(
         return Err(CoreError::PeerAuthFailed);
     }
 
-    // M-1 (Option A): begin the session under the BOUND root and obtain the
+    // OQUAKE+: finish the PAKE against the responder's msg2, deriving the shared PAKE
+    // key, and MIX it into the bound root so the session key depends on the password
+    // having matched — without any password-derived value appearing on the wire. A
+    // password mismatch fails `client_finalize` here (closed). `msg3` goes in Confirm.
+    #[allow(unused_mut)]
+    let mut session_root = br;
+    #[cfg(feature = "pq-pake")]
+    let pake_msg3: Option<Vec<u8>> = match (pake_client.take(), pake_msg2) {
+        (Some(client), Some(msg2)) => {
+            let (sk, msg3) = talkrypt_crypto::oquake::client_finalize(&client, &msg2, &th)
+                .map_err(|_| CoreError::PeerAuthFailed)?;
+            session_root = mix_pake_root(&br, &sk);
+            Some(msg3)
+        }
+        _ => None,
+    };
+
+    // M-1 (Option A): begin the session under the (PAKE-mixed) BOUND root and obtain the
     // commitment to our first ratchet message, which we sign in Confirm so the
     // responder can reject a substituted first message.
-    let (session, first_commit) = suite.begin_session_bound(br, &prekey)?;
+    let (session, first_commit) = suite.begin_session_bound(session_root, &prekey)?;
 
     // → Confirm: sign the SAME full transcript (domain-separated tag) CONCATENATED
     // with our first-message commitment, so the responder is bound to the identical
@@ -217,6 +275,10 @@ pub async fn initiate(
     w.put_bytes(&sig_i);
     w.put_bytes(&first_commit);
     w.put_bytes(&mac_i);
+    #[cfg(feature = "pq-pake")]
+    if let Some(msg3) = pake_msg3 {
+        w.put_bytes(&msg3); // OQUAKE+ client confirmation
+    }
     stream.send_frame(&w.into_vec()).await?;
 
     Ok(HandshakeResult {
@@ -231,7 +293,9 @@ pub async fn respond(
     identity: &IdentityKeyPair,
     suite: &dyn CryptoSuite,
     root0: [u8; 32],
+    pake_prk: Option<&[u8]>,
 ) -> Result<HandshakeResult> {
+    reject_pake_without_feature(pake_prk)?;
     let suite_id = suite.descriptor().id;
 
     // ← Init
@@ -239,6 +303,8 @@ pub async fn respond(
     let mut r = Reader::new(&init);
     let peer_identity = decode_identity(&mut r)?;
     let nonce_i = r.get_vec()?;
+    #[cfg(feature = "pq-pake")]
+    let pake_msg1 = if pake_prk.is_some() { Some(r.get_vec()?) } else { None };
 
     // Generate a prekey and sign the FULL transcript (H-1): the initiator's identity
     // and nonce, our identity, the prekey, our nonce, and the suite.
@@ -261,6 +327,19 @@ pub async fn respond(
     let br = bound_root(&root0, &th);
     let mac_r = confirm_mac(MAC_RESP, &br, &th);
 
+    // OQUAKE+: unmask the initiator's msg1 under our prk, encapsulate, and derive the
+    // PAKE key + confirmations; `msg2` rides the Resp flight and the pending state holds
+    // the key for the Confirm step.
+    #[cfg(feature = "pq-pake")]
+    let (pake_pending, pake_msg2) = match (pake_prk, &pake_msg1) {
+        (Some(prk), Some(msg1)) => {
+            let (pending, msg2) = talkrypt_crypto::oquake::server_respond(prk, msg1, &th)
+                .map_err(|_| CoreError::PeerAuthFailed)?;
+            (Some(pending), Some(msg2))
+        }
+        _ => (None, None),
+    };
+
     // → Resp
     let mut w = Writer::new();
     w.put_bytes(&encode_identity(identity.public()));
@@ -268,6 +347,10 @@ pub async fn respond(
     w.put_bytes(&nonce_r);
     w.put_bytes(&sig_r);
     w.put_bytes(&mac_r);
+    #[cfg(feature = "pq-pake")]
+    if let Some(msg2) = &pake_msg2 {
+        w.put_bytes(msg2);
+    }
     stream.send_frame(&w.into_vec()).await?;
 
     // ← Confirm: verify the initiator's signature over the SAME full transcript
@@ -277,6 +360,8 @@ pub async fn respond(
     let sig_i = r.get_vec()?;
     let first_commit = r.get_vec()?; // M-1 (Option A): signed first-message commitment
     let mac_i = r.get_vec()?; // M-1: initiator key-confirmation tag
+    #[cfg(feature = "pq-pake")]
+    let pake_msg3 = if pake_prk.is_some() { Some(r.get_vec()?) } else { None };
     let confirm_transcript = handshake_transcript(
         T_CONFIRM,
         &suite_id,
@@ -301,9 +386,22 @@ pub async fn respond(
         return Err(CoreError::PeerAuthFailed);
     }
 
-    // M-1 (Option A): accept under the BOUND root, enforcing the signed commitment on
-    // the first received ratchet message so an on-path peer cannot substitute it.
-    let session = suite.accept_session_bound(br, prekey_secret, &first_commit)?;
+    // OQUAKE+: verify the initiator's PAKE confirmation and MIX the shared PAKE key into
+    // the bound root (same derivation as the initiator). A password mismatch fails
+    // `server_verify` here — the handshake fails closed, password-authenticated.
+    #[allow(unused_mut)]
+    let mut session_root = br;
+    #[cfg(feature = "pq-pake")]
+    if let (Some(pending), Some(msg3)) = (pake_pending, pake_msg3) {
+        let sk = talkrypt_crypto::oquake::server_verify(&pending, &msg3)
+            .map_err(|_| CoreError::PeerAuthFailed)?;
+        session_root = mix_pake_root(&br, &sk);
+    }
+
+    // M-1 (Option A): accept under the (PAKE-mixed) BOUND root, enforcing the signed
+    // commitment on the first received ratchet message so an on-path peer cannot
+    // substitute it.
+    let session = suite.accept_session_bound(session_root, prekey_secret, &first_commit)?;
 
     Ok(HandshakeResult {
         peer_identity,
@@ -337,13 +435,13 @@ mod tests {
         let suite_r = suite.clone();
         let init_task = tokio::spawn(async move {
             let mut s = initiator_t.dial(&"bob".to_string()).await.unwrap();
-            initiate(s.as_mut(), &id_a, suite_i.as_ref(), root0)
+            initiate(s.as_mut(), &id_a, suite_i.as_ref(), root0, None)
                 .await
                 .map(|h| (h.peer_identity.fingerprint(), encrypt_one(h.session)))
         });
         let resp_task = tokio::spawn(async move {
             let mut s = bob_listener.accept().await.unwrap();
-            respond(s.as_mut(), &id_b, suite_r.as_ref(), root0)
+            respond(s.as_mut(), &id_b, suite_r.as_ref(), root0, None)
                 .await
                 .map(|h| (h.peer_identity.fingerprint(), h.session))
         });
@@ -414,13 +512,13 @@ mod tests {
         let sr = suite.clone();
         let it = tokio::spawn(async move {
             let mut s = at.dial(&"b".to_string()).await.unwrap();
-            initiate(s.as_mut(), &id_a, si.as_ref(), [1u8; 32]).await
+            initiate(s.as_mut(), &id_a, si.as_ref(), [1u8; 32], None).await
         });
         let rt = tokio::spawn(async move {
             let mut s = bl.accept().await.unwrap();
             // Responder uses a DIFFERENT root -> different bound root -> its
             // key-confirmation tag will not match the initiator's expectation.
-            respond(s.as_mut(), &id_b, sr.as_ref(), [2u8; 32]).await
+            respond(s.as_mut(), &id_b, sr.as_ref(), [2u8; 32], None).await
         });
         let ir = it.await.unwrap();
         assert!(
@@ -428,5 +526,70 @@ mod tests {
             "mismatched root must fail the initiator handshake at key confirmation"
         );
         rt.abort(); // responder is left blocked waiting for a Confirm that never comes
+    }
+
+    /// OQUAKE+ (plan 0008): a password-gated OquakePlus handshake establishes a working
+    /// session when both sides hold the same PAKE prk, and FAILS CLOSED on a mismatch —
+    /// the password authenticates via the PAKE, never via the (identical) session root.
+    #[cfg(feature = "pq-pake")]
+    #[tokio::test]
+    async fn oquake_handshake_agrees_on_matching_prk_and_fails_on_mismatch() {
+        use talkrypt_transport::Transport;
+        let reg = SuiteRegistry::with_defaults();
+        let suite = reg.get(talkrypt_crypto::DEFAULT_SUITE_ID).unwrap();
+        // Same base root0 on both sides (OquakePlus root carries no password); the
+        // password enters only through the PAKE prk.
+        let root0 = [7u8; 32];
+
+        // --- matching prk: session works ---
+        {
+            let fabric = LoopbackFabric::new();
+            let at = fabric.transport("a");
+            let bt = fabric.transport("b");
+            let mut bl = bt.listen().await.unwrap();
+            let (id_a, id_b) = (IdentityKeyPair::generate(), IdentityKeyPair::generate());
+            let (si, sr) = (suite.clone(), suite.clone());
+            let it = tokio::spawn(async move {
+                let mut s = at.dial(&"b".to_string()).await.unwrap();
+                let mut h = initiate(s.as_mut(), &id_a, si.as_ref(), root0, Some(b"shared-prk-000000000000000000001"))
+                    .await
+                    .unwrap();
+                h.session.encrypt(b"hi").unwrap()
+            });
+            let rt = tokio::spawn(async move {
+                let mut s = bl.accept().await.unwrap();
+                let h = respond(s.as_mut(), &id_b, sr.as_ref(), root0, Some(b"shared-prk-000000000000000000001"))
+                    .await
+                    .unwrap();
+                h.session
+            });
+            let ct = it.await.unwrap();
+            let mut bob = rt.await.unwrap();
+            assert_eq!(bob.decrypt(&ct).unwrap(), b"hi", "matching prk -> working session");
+        }
+
+        // --- mismatched prk: handshake fails closed ---
+        {
+            let fabric = LoopbackFabric::new();
+            let at = fabric.transport("a");
+            let bt = fabric.transport("b");
+            let mut bl = bt.listen().await.unwrap();
+            let (id_a, id_b) = (IdentityKeyPair::generate(), IdentityKeyPair::generate());
+            let (si, sr) = (suite.clone(), suite.clone());
+            let it = tokio::spawn(async move {
+                let mut s = at.dial(&"b".to_string()).await.unwrap();
+                initiate(s.as_mut(), &id_a, si.as_ref(), root0, Some(b"client-prk-00000000000000000000A")).await
+            });
+            let rt = tokio::spawn(async move {
+                let mut s = bl.accept().await.unwrap();
+                respond(s.as_mut(), &id_b, sr.as_ref(), root0, Some(b"server-prk-00000000000000000000B")).await
+            });
+            let ir = it.await.unwrap();
+            assert!(
+                matches!(ir, Err(CoreError::PeerAuthFailed)),
+                "mismatched PAKE prk must fail the handshake closed"
+            );
+            rt.abort();
+        }
     }
 }

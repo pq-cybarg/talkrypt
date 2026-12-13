@@ -92,7 +92,7 @@ impl RelayHub {
             while let Ok(mut stream) = listener.accept().await {
                 let identity = IdentityKeyPair::from_secret_bytes(id_seed);
                 let hs =
-                    handshake::respond(stream.as_mut(), &identity, suite.as_ref(), root0).await;
+                    handshake::respond(stream.as_mut(), &identity, suite.as_ref(), root0, None).await;
                 let Ok(hs) = hs else { continue };
                 let fp = hs.peer_identity.fingerprint();
                 let (writer, reader) = stream.into_split();
