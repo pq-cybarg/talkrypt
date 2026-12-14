@@ -12,7 +12,7 @@ libfuzzer-sys = "0.4"
 talkrypt-wire = { path = "../crates/wire" }
 talkrypt-core = { path = "../crates/core", features = ["fuzzing"] }
 # `fuzzing` exposes thin wrappers around the crate-private ratchet/beacon decoders.
-talkrypt-crypto = { path = "../crates/crypto", features = ["fuzzing"] }
+talkrypt-crypto = { path = "../crates/crypto", features = ["fuzzing", "pq-pake"] }
 # Mesh/transport foreign-protocol decoders (Meshtastic/MQTT/Meshcore) parse
 # untrusted radio/broker bytes before any talkrypt auth — fuzz them too (round-2).
 talkrypt-transport = { path = "../crates/transport" }
@@ -116,6 +116,12 @@ doc = false
 [[bin]]
 name = "promote_consent"
 path = "fuzz_targets/promote_consent.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "oquake_decode"
+path = "fuzz_targets/oquake_decode.rs"
 test = false
 doc = false
 
