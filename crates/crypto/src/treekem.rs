@@ -1391,37 +1391,68 @@ impl TreeKemGroup {
             )
             .map_err(|_| CryptoError::BadSignature)?;
 
-        if commit.new_capacity > self.capacity {
-            self.capacity = commit.new_capacity;
-            self.occupied.resize(self.capacity as usize, false);
-        }
-        self.apply_proposals(&commit.proposals)?;
-        // Apply an optional leaf-signature-key rotation (SECURITY-AUDIT T-2). The
-        // new key must carry a valid PoP; the committer may only rotate its OWN leaf
-        // (== the already-verified committer_leaf above). WITHOUT this a malicious
-        // committer could set sig_update to a victim's leaf (with a key + valid PoP
-        // it controls), overwrite the victim's signing key, and forge messages as
-        // the victim (a G1 regression) while locking the victim out. The leaf must
-        // be occupied. Rebinds the verifying key so the old key stops verifying.
-        if let Some((leaf, sig_public, pop)) = &commit.sig_update {
-            if *leaf != committer_leaf {
-                return Err(CryptoError::Malformed(
-                    "sig_update may only rotate the committer's own leaf",
-                ));
+        // Onyx L-3: apply the commit TRANSACTIONALLY. The mutating steps below
+        // (capacity resize, apply_proposals, sig_update rebind, process_update_path) are
+        // individually fallible; previously a failure in a LATER step (e.g. "no
+        // ciphertext for held target" in process_update_path) left membership/keys
+        // PARTLY mutated while the epoch was unchanged — a corrupted state. Snapshot the
+        // fields these steps touch and restore them on ANY error, so a
+        // malformed-but-signed commit is a no-op, not a corruption.
+        let snap_capacity = self.capacity;
+        let snap_occupied = self.occupied.clone();
+        let snap_public = self.public.clone();
+        let snap_secrets = self.secrets.clone();
+        let snap_leaf_sig_keys = self.leaf_sig_keys.clone();
+        let snap_leaf_pops = self.leaf_pops.clone();
+
+        let apply = |g: &mut Self| -> Result<Secret> {
+            if commit.new_capacity > g.capacity {
+                g.capacity = commit.new_capacity;
+                g.occupied.resize(g.capacity as usize, false);
             }
-            match self.occupied.get(*leaf as usize) {
-                Some(true) => {}
-                _ => return Err(CryptoError::Malformed("sig_update for empty leaf")),
+            g.apply_proposals(&commit.proposals)?;
+            // Apply an optional leaf-signature-key rotation (SECURITY-AUDIT T-2). The
+            // new key must carry a valid PoP; the committer may only rotate its OWN leaf
+            // (== the already-verified committer_leaf above). WITHOUT this a malicious
+            // committer could set sig_update to a victim's leaf (with a key + valid PoP
+            // it controls), overwrite the victim's signing key, and forge messages as
+            // the victim (a G1 regression) while locking the victim out. The leaf must
+            // be occupied. Rebinds the verifying key so the old key stops verifying.
+            if let Some((leaf, sig_public, pop)) = &commit.sig_update {
+                if *leaf != committer_leaf {
+                    return Err(CryptoError::Malformed(
+                        "sig_update may only rotate the committer's own leaf",
+                    ));
+                }
+                match g.occupied.get(*leaf as usize) {
+                    Some(true) => {}
+                    _ => return Err(CryptoError::Malformed("sig_update for empty leaf")),
+                }
+                verify_pop(sig_public, pop)?;
+                g.leaf_sig_keys.insert(*leaf, sig_public.clone());
+                g.leaf_pops.insert(*leaf, pop.clone());
             }
-            verify_pop(sig_public, pop)?;
-            self.leaf_sig_keys.insert(*leaf, sig_public.clone());
-            self.leaf_pops.insert(*leaf, pop.clone());
+            g.process_update_path(commit)
+        };
+
+        match apply(self) {
+            Ok(secret) => {
+                self.epoch += 1;
+                self.epoch_secret = secret;
+                self.reset_epoch();
+                Ok(())
+            }
+            Err(e) => {
+                // Roll back every partial mutation — the commit was a no-op.
+                self.capacity = snap_capacity;
+                self.occupied = snap_occupied;
+                self.public = snap_public;
+                self.secrets = snap_secrets;
+                self.leaf_sig_keys = snap_leaf_sig_keys;
+                self.leaf_pops = snap_leaf_pops;
+                Err(e)
+            }
         }
-        let secret = self.process_update_path(commit)?;
-        self.epoch += 1;
-        self.epoch_secret = secret;
-        self.reset_epoch();
-        Ok(())
     }
 
     /// Join a group from a Welcome message using the matching leaf key.
@@ -2328,6 +2359,46 @@ mod tests {
         assert!(
             m1.process_update_path(&c2).is_err(),
             "receiver accepted a commit with an inconsistent published node key (L-2 regression)"
+        );
+    }
+
+    /// Onyx L-3: a commit that AUTHENTICATES (valid committer signature) but FAILS in a
+    /// later step (here `process_update_path`, via stripped ciphertexts) must leave the
+    /// receiver's group state completely UNCHANGED — not partly mutated (capacity /
+    /// membership / keys). The commit is re-signed over its corrupted body so it passes
+    /// the F-17 auth check and reaches the fallible step.
+    #[test]
+    fn l3_failed_commit_rolls_back_cleanly() {
+        let mut host = TreeKemGroup::create();
+        let anchor = host.my_leaf_sig_public().unwrap();
+        let kp1 = LeafKeyPair::generate_with(host.profile());
+        let (_l1, _c1, w1) = host.add(&kp1.key_package()).unwrap();
+        let mut m1 = TreeKemGroup::join_with_welcome(&kp1, &w1, Some(&anchor)).unwrap();
+
+        // Host commits adding m2; corrupt the commit so process_update_path fails, then
+        // RE-SIGN the corrupted body with the host leaf key so it still authenticates.
+        let kp2 = LeafKeyPair::generate_with(host.profile());
+        let (_l2, mut commit, _w2) = host.add(&kp2.key_package()).unwrap();
+        commit.ciphertexts.clear(); // -> "no ciphertext for held target" in process_update_path
+        let from_epoch = m1.epoch(); // the epoch m1 will verify the commit against
+        let host_sig = host.my_sig.as_ref().expect("host has a leaf signing key");
+        commit.commit_sig =
+            host_sig.sign(&commit_auth_transcript(from_epoch, HOST_LEAF, &commit.encode_body()));
+
+        let before_epoch = m1.epoch();
+        let before_secret = m1.group_secret();
+        let before_occupied = m1.occupied.clone();
+        assert!(
+            m1.apply_commit_with(&commit, None).is_err(),
+            "the corrupted commit must fail to apply"
+        );
+        assert_eq!(m1.epoch(), before_epoch, "L-3: failed commit must not advance the epoch");
+        assert_eq!(m1.group_secret(), before_secret, "L-3: failed commit must not change the group secret");
+        assert_eq!(m1.occupied, before_occupied, "L-3: failed commit must not mutate membership");
+        // leaf_sig_keys must also be rolled back (the add-proposal's new leaf key removed).
+        assert!(
+            !m1.leaf_sig_keys.contains_key(&2),
+            "L-3: failed commit must not leave the proposed member's leaf key bound"
         );
     }
 
