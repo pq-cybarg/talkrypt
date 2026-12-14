@@ -336,6 +336,20 @@ impl RatchetSecret {
                     .x_pub
                     .ok_or(CryptoError::Malformed("hybrid step against PQ-pure peer"))?;
                 let dh = Zeroizing::new(self.dh(&peer_x)?); // raw X25519 secret
+                // Onyx L-7: CONTRIBUTORY check on the X25519 half. `x25519-dalek`'s
+                // `diffie_hellman` does NOT reject low-order / small-subgroup peer
+                // points; such a point drives the shared secret to all-zero, so the
+                // peer contributes nothing to the DH half and could fix it to a known
+                // value. An honest peer's ephemeral never yields an all-zero secret,
+                // so we fail closed on one. Constant-time compare (R-4): the DH output
+                // is secret. ML-KEM has an analogous implicit-rejection guarantee, so
+                // only the curve half needs this explicit gate.
+                use subtle::ConstantTimeEq as _;
+                if dh.ct_eq(&[0u8; SS_LEN]).unwrap_u8() == 1 {
+                    return Err(CryptoError::Malformed(
+                        "non-contributory X25519 shared secret (low-order peer point)",
+                    ));
+                }
                 let mut ikm = Zeroizing::new(Vec::with_capacity(64));
                 ikm.extend_from_slice(&*dh);
                 ikm.extend_from_slice(kem_ss);
@@ -497,6 +511,39 @@ mod tests {
             // regardless of cosmetic padding.
             let expected = if p.posture.has_ec() { 64 } else { 32 };
             assert_eq!(ikm_send.len(), expected);
+        }
+    }
+
+    /// Onyx L-7: a hybrid step against a peer whose X25519 public is a low-order
+    /// point (here the all-zero u-coordinate) drives the DH half to an all-zero
+    /// shared secret — a non-contributory key. The combiner must fail closed rather
+    /// than derive a session from attacker-fixed curve material.
+    #[test]
+    fn l7_rejects_non_contributory_x25519_point() {
+        let p = KemProfile::hybrid();
+        let (send_sec, _send_pub) = RatchetSecret::generate(p);
+        let (recv_sec, mut recv_pub) = RatchetSecret::generate(p);
+
+        // Force the peer's X25519 public to the all-zero low-order point.
+        recv_pub.x_pub = Some([0u8; 32]);
+
+        // Sender side: step_to must reject before keying anything.
+        match send_sec.step_to(&recv_pub) {
+            Err(CryptoError::Malformed(_)) => {}
+            other => panic!("step_to accepted a non-contributory X25519 point: {other:?}"),
+        }
+
+        // Receiver side is symmetric: a real encapsulation but a low-order sender
+        // X25519 public must also be rejected by step_from.
+        let (ct, _ss) = recv_pub.encapsulate().unwrap();
+        let mut forged_sender = {
+            let (_s, pk) = RatchetSecret::generate(p);
+            pk
+        };
+        forged_sender.x_pub = Some([0u8; 32]);
+        match recv_sec.step_from(&forged_sender, &ct) {
+            Err(CryptoError::Malformed(_)) => {}
+            other => panic!("step_from accepted a non-contributory X25519 point: {other:?}"),
         }
     }
 
