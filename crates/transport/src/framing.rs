@@ -39,9 +39,23 @@ pub(crate) async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec
     if len > MAX_FRAME {
         return Err(TransportError::Io("frame exceeds MAX_FRAME".into()));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)
-        .await
-        .map_err(|_| TransportError::Closed)?;
+    // Onyx L-6: read the body INCREMENTALLY rather than `vec![0u8; len]` up front — a
+    // pre-authentication peer could claim `len` up to MAX_FRAME (16 MiB) and send nothing,
+    // forcing a 16 MiB allocation per idle connection. Reading into a bounded chunk and
+    // appending makes peak memory track the bytes ACTUALLY received; a silent peer costs
+    // one chunk, not the whole frame. `read_exact` still enforces exactly `len` bytes
+    // (early EOF => Closed), so no behavior change for a well-formed frame.
+    const CHUNK: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(len.min(CHUNK));
+    let mut remaining = len;
+    let mut chunk = [0u8; CHUNK];
+    while remaining > 0 {
+        let n = remaining.min(CHUNK);
+        r.read_exact(&mut chunk[..n])
+            .await
+            .map_err(|_| TransportError::Closed)?;
+        buf.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
     Ok(buf)
 }

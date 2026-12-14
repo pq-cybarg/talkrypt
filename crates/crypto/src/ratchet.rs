@@ -30,6 +30,15 @@ use crate::kdf::{kdf_ck, kdf_mk, kdf_rk, KEY_LEN};
 /// memory a peer can force us to allocate by claiming large message numbers.
 pub const MAX_SKIP: usize = 1000;
 
+/// Onyx L-8: a fixed 32-byte fingerprint of an encoded sending ratchet public,
+/// used as the `skipped` map key instead of the full ~1.6 KiB encoding. Uses the
+/// project hash (SHA3-384 / SHA-384 under `cnsa-sha2`) via `hash::fingerprint`;
+/// these are public, non-secret keys, so the fingerprint only needs collision
+/// resistance to keep distinct sending chains from aliasing, which it has.
+fn chain_fingerprint(encoded_pub: &[u8]) -> [u8; 32] {
+    crate::hash::fingerprint::<32>(&[encoded_pub])
+}
+
 /// Per-message header, authenticated as AEAD associated data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Header {
@@ -105,8 +114,16 @@ pub struct Session {
     recv_n: u32,
     need_send_ratchet: bool,
 
-    /// Skipped message-key seeds, keyed by (sender ratchet pub bytes, n).
-    skipped: BTreeMap<(Vec<u8>, u32), [u8; KEY_LEN]>,
+    /// Skipped message-key seeds, keyed by (sender ratchet-pub FINGERPRINT, n).
+    ///
+    /// Onyx L-8: the key was the FULL encoded ratchet public (~1.6 KiB for
+    /// ML-KEM-1024), cloned once per skipped message — so a peer forcing `MAX_SKIP`
+    /// (1000) skips pinned ~1.6 MiB of near-duplicate keys and paid an O(key-len)
+    /// `BTreeMap` comparison on every lookup. Keying by a 32-byte SHA3-384/SHA-384
+    /// fingerprint of the encoded public (`chain_fingerprint`) collapses that to a
+    /// fixed 32 bytes per entry with constant-length comparisons; the fingerprint is
+    /// collision-resistant, so distinct sending chains never alias.
+    skipped: BTreeMap<([u8; 32], u32), [u8; KEY_LEN]>,
 
     /// Onyx M-1 (Option A): on a responder, the commitment the initiator SIGNED in
     /// the handshake `Confirm` over its first ratchet message's key contribution
@@ -368,13 +385,12 @@ impl Session {
         let chain_id = self
             .peer_ratchet
             .as_ref()
-            .map(|p| p.encode())
+            .map(|p| chain_fingerprint(&p.encode()))
             .unwrap_or_default();
         while self.recv_n < until {
             let ck = Zeroizing::new(self.recv_ck.expect("recv chain present"));
             let (next_ck, mk_seed) = kdf_ck(&ck);
-            self.skipped
-                .insert((chain_id.clone(), self.recv_n), *mk_seed);
+            self.skipped.insert((chain_id, self.recv_n), *mk_seed);
             self.recv_ck = Some(*next_ck);
             self.recv_n += 1;
         }
@@ -382,7 +398,7 @@ impl Session {
     }
 
     fn try_skipped(&mut self, header: &Header, ct: &[u8], aad: &[u8]) -> Result<Option<Vec<u8>>> {
-        let id = (header.ratchet_pub.encode(), header.n);
+        let id = (chain_fingerprint(&header.ratchet_pub.encode()), header.n);
         if let Some(mk_seed) = self.skipped.get(&id).copied() {
             let mk_seed = Zeroizing::new(mk_seed);
             let (key, nonce) = kdf_mk(&mk_seed); // key: Zeroizing
@@ -558,6 +574,39 @@ mod tests {
         assert_eq!(bob.decrypt(&a3).unwrap(), b"a3");
         assert_eq!(bob.decrypt(&a1).unwrap(), b"a1");
         assert_eq!(bob.decrypt(&a2).unwrap(), b"a2");
+    }
+
+    /// Onyx L-8: the skipped-key map is now keyed by a 32-byte fingerprint of the
+    /// sending ratchet public rather than its full ~1.6 KiB encoding. Two skipped
+    /// messages from DIFFERENT sending chains must remain independently retrievable
+    /// (no fingerprint aliasing), and the stored key is a fixed 32 bytes.
+    #[test]
+    fn l8_skipped_map_keyed_by_fingerprint_no_aliasing() {
+        let (mut alice, mut bob) = pair();
+        // Chain 1: a0 skipped, a1 delivered -> a0 buffered under chain-1 fingerprint.
+        let a0 = alice.encrypt(b"a0").unwrap();
+        let a1 = alice.encrypt(b"a1").unwrap();
+        bob.decrypt(&a1).unwrap();
+        // Bob replies to force Alice into a NEW sending chain.
+        let b0 = bob.encrypt(b"b0").unwrap();
+        alice.decrypt(&b0).unwrap();
+        // Chain 2: c0 skipped, c1 delivered -> c0 buffered under chain-2 fingerprint.
+        let c0 = alice.encrypt(b"c0").unwrap();
+        let c1 = alice.encrypt(b"c1").unwrap();
+        bob.decrypt(&c1).unwrap();
+
+        // Both buffered keys live under distinct 32-byte fingerprints.
+        assert_eq!(bob.skipped.len(), 2, "both skipped keys must coexist");
+        assert!(
+            bob.skipped.keys().all(|(fp, _)| fp.len() == 32),
+            "map key must be the fixed 32-byte fingerprint"
+        );
+        let fps: std::collections::BTreeSet<_> = bob.skipped.keys().map(|(fp, _)| *fp).collect();
+        assert_eq!(fps.len(), 2, "distinct chains must not alias to one fingerprint");
+
+        // Late delivery of both skipped messages still succeeds, each from its chain.
+        assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
+        assert_eq!(bob.decrypt(&c0).unwrap(), b"c0");
     }
 
     #[test]
