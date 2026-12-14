@@ -40,6 +40,7 @@ easycrypt:
 	$(EASYCRYPT) compile GroupAuthQROM.ec
 	$(EASYCRYPT) compile ConfidentialityQROM.ec
 	$(EASYCRYPT) compile LeafSigDeriveUnlink.ec
+	$(EASYCRYPT) compile OquakePakePQ.ec
 
 clean:
 	rm -f *.checked *.krml *.eco

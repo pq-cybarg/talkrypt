@@ -38,6 +38,7 @@ covers the gap (a differential test, a fuzz target, a KAT, or code review).
 | `GroupAuthQROM.ec` | group-auth EUF-CMA in the quantum random-oracle model | reduction to ML-DSA EUF-CMA, assumed |
 | `ConfidentialityQROM.ec` | message confidentiality (IND-CCA) in QROM | reduction to ML-KEM IND-CCA, assumed |
 | `LeafSigDeriveUnlink.ec` | derived leaf signing keys are unlinkable across groups | KDF modeled as a PRF |
+| `OquakePakePQ.ec` | OQUAKE+ PQ-PAKE **password-hiding / no-offline-oracle** (the Onyx L-1 fix); experimental `pq-pake` | EKE modeled as a PRF over a uniform Kemeleon encoding; **O-a below** |
 
 ## The three standing, documented gaps (not regressions — inherent)
 
@@ -73,6 +74,7 @@ specific gaps are named here so no reader over-reads the IND-CCA checkmark:
 | C-b | The **hybrid combiner is not modeled**: the single-KEM game does not cover the `dh ‖ kem_ss` concatenation (`hybrid.rs`), so the headline "secure if either X25519 **or** ML-KEM is unbroken" property has no machine-checked support. | `ConfidentialityQROM.ec` vs `hybrid.rs` | a combiner lemma (dual-PRF / concatenation-KDF) is future FV work; today the property rests on the standard KEM-combiner argument. |
 | C-c | The `IND_CCA` module **omits the decapsulation oracle** (elided in the game), so what is checked is CPA-shaped; full IND-CCA is asserted in prose. | `ConfidentialityQROM.ec` | ML-KEM-1024 IND-CCA-QROM (FIPS 203), assumed + ACVP KATs. |
 | C-d | **Beacon broadcast mode** (static per-chat key + random 96-bit nonce, `beacon.rs`) is outside the proof's `aead_one_time` assumption (which requires a fresh per-message key). Mitigated in code: the nonce is health-gated and the SP 800-38D ~2³² bound is far beyond any beacon cadence (L1-02). | `beacon.rs` | not a model of the beacon mode; bounded by usage + documented. |
+| O-a | **OQUAKE+ scope** (`OquakePakePQ.ec`): machine-checks PASSWORD-HIDING (no offline oracle — the Onyx L-1 property) by abstracting the EKE as a single PRF over a uniform Kemeleon encoding. NOT modeled: the one-time-pad composition + Kemeleon's 2^-132 statistical-uniformity bound (named assumptions), and the FULL mutual-authentication/UC PAKE proof, which needs a **programmable quantum ideal cipher** (eprint 2025/458). Experimental, off by default. | `oquake.rs`, `kemeleon.rs` | mac_kdf/KMAC256-as-PRF + KEM public-key uniformity, assumed; full BPR/UC proof tracked (plan 0008). |
 
 Authentication coverage is NOT subject to these: `GroupAuthQROM.ec` models the real
 `decrypt_verified` acceptance function branch-for-branch and reduces tightly to
