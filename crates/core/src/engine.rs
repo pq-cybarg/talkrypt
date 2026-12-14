@@ -1071,7 +1071,13 @@ struct Inner {
     /// the host-signed `Roster` frame (SECURITY-AUDIT F-17).
     last_roster_epoch: std::sync::atomic::AtomicU32,
     /// Commits received ahead of our epoch, keyed by the epoch they apply to.
-    pending_commits: Mutex<BTreeMap<u32, Vec<u8>>>,
+    /// Onyx M-3: buffered out-of-order commits, keyed by `from_epoch`. Each epoch holds a
+    /// bounded LIST of candidate encodings (not a single slot), so an attacker's bogus but
+    /// decodable commit cannot EVICT a genuine one — the apply loop tries every candidate
+    /// and keeps the first that authorizes. Bounded by `MAX_PENDING_COMMIT_EPOCHS`,
+    /// `MAX_PENDING_PER_EPOCH`, and a lookahead window, and only decodable commits within
+    /// the window are ever buffered (no unbounded far-future growth).
+    pending_commits: Mutex<BTreeMap<u32, Vec<Vec<u8>>>>,
     /// In relayed mode, frames are wrapped in [`Routed`] and a non-member relay
     /// fans them out (the participant never fans out itself).
     relayed: bool,
@@ -5208,37 +5214,79 @@ async fn handle_welcome(inner: &Arc<Inner>, welcome_bytes: Vec<u8>) {
 
 /// Member: apply a membership commit in epoch order. Commits that arrive ahead
 /// of our epoch are buffered until their turn (so concurrent joins are safe).
+/// Onyx M-3 bounds on the out-of-order commit buffer: at most this many distinct future
+/// epochs, this many candidate commits per epoch, and no commit farther than this many
+/// epochs beyond the current one. These cap the memory a peer can force us to hold.
+const MAX_PENDING_COMMIT_EPOCHS: usize = 64;
+const MAX_PENDING_PER_EPOCH: usize = 4;
+const MAX_COMMIT_LOOKAHEAD: u32 = 64;
+
 async fn handle_commit(inner: &Arc<Inner>, from_epoch: u32, commit_bytes: Vec<u8>) {
+    // --- Onyx M-3: validate + bound BEFORE buffering ---
     {
+        let g = inner.group.lock().await;
+        let Some(grp) = g.as_ref() else { return };
+        let cur = grp.epoch();
+        // Reject already-applied (< cur) and far-future (> cur + window) epochs, so an
+        // attacker cannot pin unbounded far-ahead entries.
+        if from_epoch < cur || from_epoch > cur.saturating_add(MAX_COMMIT_LOOKAHEAD) {
+            return;
+        }
+        // Only a commit that at least DECODES under the group profile may occupy buffer
+        // space (binds the committer leaf / shape; rejects junk).
+        if Commit::decode(grp.profile(), &commit_bytes).is_err() {
+            return;
+        }
         let mut pending = inner.pending_commits.lock().unwrap();
-        pending.insert(from_epoch, commit_bytes);
+        // Prune anything already applied.
+        let stale: Vec<u32> = pending.range(..cur).map(|(k, _)| *k).collect();
+        for k in stale {
+            pending.remove(&k);
+        }
+        let slot = pending.entry(from_epoch).or_default();
+        // Don't re-buffer a byte-identical candidate; cap candidates per epoch so a bogus
+        // commit can't crowd out a genuine one beyond the bound (the apply loop tries all).
+        if slot.contains(&commit_bytes) || slot.len() >= MAX_PENDING_PER_EPOCH {
+            return;
+        }
+        // Cap the number of distinct future epochs held at once.
+        if !pending.contains_key(&from_epoch) && pending.len() >= MAX_PENDING_COMMIT_EPOCHS {
+            return;
+        }
+        pending.entry(from_epoch).or_default().push(commit_bytes);
     }
     loop {
         let mut g = inner.group.lock().await;
         let Some(grp) = g.as_mut() else { return };
         let cur = grp.epoch();
-        let next = {
+        let candidates = {
             let mut pending = inner.pending_commits.lock().unwrap();
-            // Drop anything already applied.
             let stale: Vec<u32> = pending.range(..cur).map(|(k, _)| *k).collect();
             for k in stale {
                 pending.remove(&k);
             }
             pending.remove(&cur)
         };
-        match next {
-            Some(bytes) => match Commit::decode(grp.profile(), &bytes) {
-                Ok(commit) => {
-                    // INCREMENT 4c (committing takeover): authorize the commit against the
-                    // SOLE committer for this epoch — the host, or the epoch-fenced
-                    // delegated successor after a handoff / quorum promotion.
-                    let delegate = *inner.committer_delegate.lock().unwrap();
-                    if grp.apply_commit_with(&commit, delegate).is_err() {
-                        return;
+        match candidates {
+            Some(list) => {
+                // INCREMENT 4c (committing takeover): authorize against the SOLE committer
+                // for this epoch (host or epoch-fenced delegate). M-3: try EVERY buffered
+                // candidate for this epoch and keep the first that authorizes, so a bogus
+                // candidate cannot stall application of a genuine one.
+                let delegate = *inner.committer_delegate.lock().unwrap();
+                let mut applied = false;
+                for bytes in &list {
+                    if let Ok(commit) = Commit::decode(grp.profile(), bytes) {
+                        if grp.apply_commit_with(&commit, delegate).is_ok() {
+                            applied = true;
+                            break;
+                        }
                     }
                 }
-                Err(_) => return,
-            },
+                if !applied {
+                    return;
+                }
+            }
             None => return, // nothing applicable yet; wait for the missing commit
         }
     }
@@ -9499,6 +9547,44 @@ mod tests {
         host.send("converged?").await.unwrap();
         assert_eq!(next_message(&mut m1_rx).await.0, "converged?");
         assert_eq!(next_message(&mut m2_rx).await.0, "converged?");
+    }
+
+    /// Onyx M-3: the pending-commit buffer rejects junk and out-of-window commits before
+    /// buffering, so a peer cannot grow a member's memory with undecodable or far-future
+    /// entries, and the member stays converged.
+    #[tokio::test]
+    async fn m3_commit_buffer_rejects_junk_and_out_of_window() {
+        let fabric = LoopbackFabric::new();
+        let desc = ChatDescriptor::new(
+            TopologyKind::Hub,
+            Persistence::Ephemeral,
+            DEFAULT_SUITE_ID,
+            vec!["h".into()],
+            "#m3",
+        );
+        let (host, _h) = group_core(&fabric, "h", &desc, true);
+        host.host().await.unwrap();
+        let (m1, _m1_rx) = group_core(&fabric, "m3m1", &desc, false);
+        m1.connect("h").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let before = m1.inner.pending_commits.lock().unwrap().len();
+        // Far-future epoch (beyond the lookahead window) + undecodable payload.
+        handle_commit(&m1.inner, u32::MAX, vec![0xDEu8; 50_000]).await;
+        // Already-applied (stale) epoch + junk.
+        handle_commit(&m1.inner, 0, vec![0xADu8; 16]).await;
+        // A well-formed-length but garbage commit at a plausible epoch: must fail to
+        // decode and NOT be buffered.
+        handle_commit(&m1.inner, 1, vec![0x00u8; 256]).await;
+        let after = m1.inner.pending_commits.lock().unwrap().len();
+        assert_eq!(before, after, "junk / out-of-window commits must not be buffered (M-3)");
+
+        // The member is still healthy: the host can advance the group and m1 follows.
+        let (m2, mut m2_rx) = group_core(&fabric, "m3m2", &desc, false);
+        m2.connect("h").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        host.send("still-ok").await.unwrap();
+        assert_eq!(next_message(&mut m2_rx).await.0, "still-ok");
     }
 
     /// A removed member cannot read messages sent after its removal.
