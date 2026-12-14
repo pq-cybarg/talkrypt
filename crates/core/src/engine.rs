@@ -139,6 +139,16 @@ pub enum Event {
 /// onion dial and descriptor fetch.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Onyx M-2: maximum number of inbound pre-authentication handshakes allowed to
+/// run concurrently. The host accept loop processes each inbound connection by
+/// spawning its handshake as its own task (so one stalling peer can't block the
+/// loop head-of-line) and acquires one of these permits first; when all permits
+/// are held the loop stops accepting until one frees, so an attacker cannot force
+/// unbounded task/memory growth by opening many sockets at once. A stalling peer
+/// holds a permit only until `CONNECT_TIMEOUT` elapses, bounding worst-case
+/// pre-auth occupancy to `MAX_INFLIGHT_HANDSHAKES` sockets for that window.
+const MAX_INFLIGHT_HANDSHAKES: usize = 64;
+
 /// Domain-separation prefix for the host-signed `Roster` frame (SECURITY-AUDIT
 /// F-17). Distinct from every crypto-layer context so a roster signature can
 /// never be confused with a commit/message/PoP signature.
@@ -2066,32 +2076,68 @@ impl Core {
         let endpoint = listener.endpoint();
         let inner = self.inner.clone();
         let mut listener = listener;
+        // Onyx M-2: bound concurrent pre-auth handshakes. The accept loop acquires a
+        // permit BEFORE accepting the next socket, so when `MAX_INFLIGHT_HANDSHAKES`
+        // handshakes are in flight it stops pulling new connections until one frees —
+        // capping attacker-forced task/memory growth.
+        let handshake_slots = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_HANDSHAKES));
         tokio::spawn(async move {
-            while let Ok(mut stream) = listener.accept().await {
-                // OQUAKE+ (plan 0008): a password-gated OquakePlus channel authenticates
-                // the password via the PAKE in the handshake; `None` otherwise.
-                #[cfg(feature = "pq-pake")]
-                let pake = inner.descriptor.oquake_prk();
-                #[cfg(feature = "pq-pake")]
-                let pake_ref = pake.as_deref().map(|k| k.as_slice());
-                #[cfg(not(feature = "pq-pake"))]
-                let pake_ref: Option<&[u8]> = None;
-                let hs = handshake::respond(
-                    stream.as_mut(),
-                    &inner.identity,
-                    inner.suite.as_ref(),
-                    inner.root0,
-                    pake_ref,
-                )
-                .await;
-                match hs {
-                    Ok(hs) => register(&inner, stream, hs, false),
-                    Err(e) => {
-                        let _ = inner
-                            .events_tx
-                            .send(Event::Error(format!("inbound handshake failed: {e}")));
+            loop {
+                // Hold a permit across the accept + the spawned handshake; it is
+                // released when the handshake task finishes (success, failure, or
+                // timeout). `Semaphore` is never closed, so acquire cannot fail.
+                let permit = match handshake_slots.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                let mut stream = match listener.accept().await {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let inner = inner.clone();
+                // Onyx M-2: run EACH inbound handshake in its own task so a peer that
+                // connects and then stalls (never completing, or trickling bytes)
+                // cannot block the accept loop head-of-line for every other peer.
+                tokio::spawn(async move {
+                    let _permit = permit; // released on task exit, freeing the slot
+                    // OQUAKE+ (plan 0008): a password-gated OquakePlus channel
+                    // authenticates the password via the PAKE in the handshake; `None`
+                    // otherwise.
+                    #[cfg(feature = "pq-pake")]
+                    let pake = inner.descriptor.oquake_prk();
+                    #[cfg(feature = "pq-pake")]
+                    let pake_ref = pake.as_deref().map(|k| k.as_slice());
+                    #[cfg(not(feature = "pq-pake"))]
+                    let pake_ref: Option<&[u8]> = None;
+                    // Onyx M-2 / F-26: bound the inbound handshake too. The connect
+                    // side already times out (F-26); the host side previously did not,
+                    // so a stalling peer could pin a handshake task (and its slot)
+                    // indefinitely. Mirror CONNECT_TIMEOUT here.
+                    let hs = tokio::time::timeout(
+                        CONNECT_TIMEOUT,
+                        handshake::respond(
+                            stream.as_mut(),
+                            &inner.identity,
+                            inner.suite.as_ref(),
+                            inner.root0,
+                            pake_ref,
+                        ),
+                    )
+                    .await;
+                    match hs {
+                        Ok(Ok(hs)) => register(&inner, stream, hs, false),
+                        Ok(Err(e)) => {
+                            let _ = inner
+                                .events_tx
+                                .send(Event::Error(format!("inbound handshake failed: {e}")));
+                        }
+                        Err(_) => {
+                            let _ = inner.events_tx.send(Event::Error(
+                                "inbound handshake timed out".to_string(),
+                            ));
+                        }
                     }
-                }
+                });
             }
         });
         Ok(endpoint)
@@ -5948,6 +5994,42 @@ mod tests {
         .expect("Event::Vouch must arrive");
         assert!(got, "one stranger vouch clears Count(1) at the host");
         assert!(host.vouch_decision(target).vouched);
+    }
+
+    /// Onyx M-2: a peer that connects but STALLS the handshake (opens the socket,
+    /// sends nothing) must not block the host accept loop head-of-line. A
+    /// well-behaved joiner connecting afterward must still complete promptly — which
+    /// only holds because each inbound handshake now runs in its own task.
+    #[tokio::test]
+    async fn m2_stalling_peer_does_not_block_accept_loop() {
+        use talkrypt_transport::Transport as _;
+        let fabric = LoopbackFabric::new();
+        let desc = ChatDescriptor::new(
+            TopologyKind::P2P,
+            Persistence::Ephemeral,
+            DEFAULT_SUITE_ID,
+            vec![],
+            "#m2",
+        );
+        let (host, _hrx) = core_on(&fabric, "host", &desc);
+        host.host().await.unwrap();
+
+        // Malicious/stalling peer: dial the host at the transport layer and hold the
+        // raw stream open without ever sending a handshake. The host's spawned
+        // handshake task blocks on read (ending only at CONNECT_TIMEOUT, far beyond
+        // this test), so if the accept loop were serial it would be wedged here.
+        let stall_transport = fabric.transport("staller");
+        let _stall_stream = stall_transport
+            .dial(&"host".to_string())
+            .await
+            .expect("staller dial should connect at the transport layer");
+
+        // A well-behaved joiner must still handshake promptly despite the staller.
+        let (joiner, _jrx) = core_on(&fabric, "joiner", &desc);
+        tokio::time::timeout(Duration::from_secs(5), joiner.connect("host"))
+            .await
+            .expect("accept loop blocked head-of-line by a stalling peer (M-2 regression)")
+            .expect("joiner handshake should succeed");
     }
 
     // A viewer stricter than the chat baseline withholds the tint though the chat bar
