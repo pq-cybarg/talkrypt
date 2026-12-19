@@ -54,6 +54,18 @@ else
   echo "  cargo-deny not installed — 'cargo install cargo-deny'"; rc=2
 fi
 
+# Onyx L-4: the two scans above evaluate REGISTRY-sourced lock entries, so the
+# third-party/ crates (local path / git `[patch.*]` overrides) escape them. Chain
+# the vendored-crate advisory scan so a local run covers them too, matching CI.
+echo
+echo "== vendored-crate advisory scan (scripts/audit-vendored.sh) =="
+if bash "$ROOT/scripts/audit-vendored.sh"; then :; else
+  vrc=$?
+  # Propagate a real finding (rc=1) as a failure; a missing tool (rc=2) only
+  # downgrades to the tools-missing state if nothing worse was already seen.
+  if [ "$vrc" = "2" ] && [ "$rc" = "0" ]; then rc=2; else rc=1; fi
+fi
+
 echo
 case "$rc" in
   0) echo "RESULT: dependency audit clean." ;;
