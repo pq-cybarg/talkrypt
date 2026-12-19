@@ -2555,7 +2555,7 @@ dependencies = [
  "quote",
  "sha3 0.12.0",
  "strum 0.28.0",
- "syn 2.0.118",
+ "syn 3.0.9",
  "unicode-ident",
  "void",
 ]
@@ -10372,7 +10372,7 @@ dependencies = [
 
 [[package]]
 name = "snow"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "aes-gcm 0.10.3",
  "blake2 0.10.6",

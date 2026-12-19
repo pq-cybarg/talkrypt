@@ -13,9 +13,9 @@ env:
 
 on:
   push:
-    paths: ["**/Cargo.toml", "Cargo.lock", "deny.toml", ".github/workflows/audit.yml", "scripts/audit-deps.sh"]
+    paths: ["**/Cargo.toml", "Cargo.lock", "deny.toml", "third-party/**", ".github/workflows/audit.yml", "scripts/audit-deps.sh", "scripts/audit-vendored.sh"]
   pull_request:
-    paths: ["**/Cargo.toml", "Cargo.lock", "deny.toml"]
+    paths: ["**/Cargo.toml", "Cargo.lock", "deny.toml", "third-party/**", "scripts/audit-vendored.sh"]
   schedule:
     - cron: "0 7 * * 1"   # every Monday 07:00 UTC — catch freshly-disclosed advisories
   workflow_dispatch: {}
@@ -41,3 +41,8 @@ jobs:
           command -v cargo-deny  >/dev/null || cargo install cargo-deny  --locked
       - name: Dependency advisory + supply-chain scan
         run: bash scripts/audit-deps.sh
+      - name: Vendored-crate advisory scan (Onyx L-4)
+        # third-party/ crates carry a local path/git source in Cargo.lock, so the
+        # registry-source `cargo audit` above skips them. This scans each vendored
+        # crate's real name+version against RustSec so an advisory can't escape.
+        run: bash scripts/audit-vendored.sh

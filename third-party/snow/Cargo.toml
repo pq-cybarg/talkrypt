@@ -12,7 +12,7 @@
 [package]
 edition = "2018"
 name = "snow"
-version = "0.9.6"
+version = "0.9.7"
 authors = [
     "Jake McGinty <me@jakebot.org>",
     "trevp",
