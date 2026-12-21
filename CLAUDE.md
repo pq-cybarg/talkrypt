@@ -29,7 +29,7 @@ touch it.
 - `docs/` — design/spec docs; `docs/plans/` holds numbered TDD implementation plans
 - `scripts/` — packaging, release, artifact verification (`verify.sh` checks SHA-384 **and** SHA3-384, plus every PQ co-signature present: ML-DSA-87 + SLH-DSA, via `talkrypt-relsign`; no keys live in the repo)
 - `ci/` — FIPS-posture checks (`fips-compliance-check.sh`, `fips.Dockerfile`)
-- `third-party/` — vendored source-patched crates (`rsa`, `sqlx-sqlite`, `superboring`) wired via `[patch.crates-io]`; read their `TALKRYPT-PATCH.md`/Cargo.toml rationale before touching
+- `third-party/` — 16 vendored source-patched crates wired via `[patch.*]` at the workspace root (mostly the Arti/Tor and nym cosmos/credential trees — e.g. `rsa`, `snow`, `sqlx-sqlite`, `libsqlite3-sys`, `superboring`, `ssh-key-fork-arti`, `cosmrs`, `tendermint`); each carries a `TALKRYPT-PATCH.md` (or an in-manifest note) with its rationale — read it before touching. These have a local path/git source, so they escape the registry `cargo audit`; `scripts/audit-vendored.sh` scans them against RustSec (CI-gated)
 
 ## Common commands
 

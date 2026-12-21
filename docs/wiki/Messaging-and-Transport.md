@@ -9,11 +9,12 @@ How a chat is described, joined, routed, and carried. Deep specs:
 A chat is a **descriptor** serialized to a `talkrypt://<base32>` URI (also a QR):
 it encodes version, [topology](#topologies), persistence (ephemeral/persistent),
 [suite](Cryptography.md) id + params, endpoint(s) (`.onion` + a client-auth
-key), a one-time **invite token**, the initial channel, a group flag, and an
+key), a pre-shared **invite token**, the initial channel, a group flag, and an
 optional [classification marking](Classification-and-Compliance.md). A peer
 missing the named suite gets a precise error telling them which suite to enable.
 
-The **invite token** is a one-time pre-shared secret that seeds the session root
+The **invite token** is a pre-shared secret (reused for every join/reconnect, not
+consumed per-use — effectively the chat key) that seeds the session root
 key, so only descriptor-holders can complete a handshake — the first-contact MITM
 defense. An optional **channel password** is mixed into the root via Argon2id and
 shared out-of-band, so capturing the link alone still can't join.

@@ -133,7 +133,7 @@ persistence       Ephemeral | Persistent          (Hub/Hybrid only)
 suite_id          e.g. "tk.dr.x25519+mlkem1024.aes256gcm.sha384.mldsa87"
 suite_params      opaque, suite-defined bytes
 endpoints         one or more .onion addresses (+ client-auth pubkey)
-invite_token      one-time pre-shared secret for authenticated first contact
+invite_token      pre-shared chat secret seeding root0 (reused every join/reconnect, NOT consumed per-use)
 channel           initial channel name(s)
 ```
 

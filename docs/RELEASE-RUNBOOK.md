@@ -169,9 +169,16 @@ and the compiler that built the binaries.
 
 ## 4. Deploy to GitHub Releases (draft-first, reversible)
 
+> **Tag naming (Onyx D-8).** This is pre-release software, so the tag MUST be a
+> SemVer **prerelease**: `v1.0.0-rc.N` (e.g. `v1.0.0-rc.2`), never a bare
+> `v1.0.0` and never a non-SemVer form like `1.0.0rc.1a`. GitHub auto-marks a
+> `-rc.*` tag as a prerelease. Reserve the bare `v1.0.0` tag for the final release
+> once an independent audit clears the honest-scope gate. The `--tag v1.0.0` below
+> is only a flag example — pass the current `-rc.N`.
+
 ```sh
 ! bash scripts/release-deploy.sh                 # re-verify dist/, create a DRAFT (nothing public, no tag ref yet)
-! bash scripts/release-deploy.sh --tag v1.0.0    # override tag (default: v<cli version>)
+! bash scripts/release-deploy.sh --tag v1.0.0-rc.2  # override tag (default: v<cli version>); use the -rc.N prerelease form
 ! GIT_SSH_COMMAND=/usr/bin/ssh bash scripts/release-deploy.sh --publish   # make PUBLIC (explicit, outward-facing)
 ! bash scripts/release-deploy.sh --repo owner/name
 ```
