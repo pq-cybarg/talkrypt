@@ -116,7 +116,8 @@ auto-broadcasts when you start a chat. Two transports run together:
   invite over a socket the scanner reads. Permissions: NEARBY_WIFI_DEVICES
   (API 33+, `neverForLocation`) or fine location (pre-33), plus CHANGE_WIFI_STATE.
 
-What crosses the air is only the `talkrypt://` invite (a one-time token); the
+What crosses the air is only the `talkrypt://` invite (a pre-shared chat secret,
+reused for every join/reconnect — treat it as the chat key, not a single-use token); the
 chat still runs over the authenticated, AEAD-encrypted session and can be
 password- or registry-gated. Discovery is convenience, **never** a trust anchor —
 the safety-number / account checks still apply.

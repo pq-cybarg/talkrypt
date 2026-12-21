@@ -37,7 +37,7 @@ This wiki is the feature map. Each page links to the authoritative spec in
 ## In one paragraph
 
 You create a chat and get a `talkrypt://…` invite (also a QR). A peer joins with
-it; a one-time invite token + an out-of-band [safety number](Identity-and-Accounts.md)
+it; a pre-shared invite token + an out-of-band [safety number](Identity-and-Accounts.md)
 defeat first-contact MITM. Every message is sealed with a [Double
 Ratchet](Cryptography.md) (per-message forward secrecy + post-compromise
 recovery) whose asymmetric step is a hybrid PQ KEM. Groups re-key per epoch with

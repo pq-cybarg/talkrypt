@@ -24,9 +24,13 @@
 >   classification-marking feature is **advisory labeling only** — it is not an
 >   accreditation and confers no authority to store, process, or transmit
 >   classified information at any level.
-> - **NOT independently audited or formally verified.** No third party has
->   reviewed this code or its cryptographic design. The bundled fuzzing and a
->   single Kani proof are the authors' own tests, not an audit.
+> - **NOT independently audited; only partially formally verified.** No third
+>   party has reviewed this code or its cryptographic design. The repo does carry
+>   machine-checked proofs — several F* and EasyCrypt proofs plus Kani harnesses
+>   (see `formal/README.md`) — but they verify **hand-written models and the wire
+>   decoders, NOT the full Rust implementation**, and the authors wrote them: they
+>   are the authors' own tests, not an audit. The bundled fuzzing is likewise the
+>   authors' own. Treat the implementation as unverified.
 >
 > **"CNSA 2.0-aligned" means it uses those algorithms — it does NOT mean
 > certified, validated, accredited, or fit for protecting real sensitive data.**

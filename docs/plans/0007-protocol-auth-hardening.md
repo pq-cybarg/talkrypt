@@ -3,7 +3,7 @@
 Status: ACTIVE (started 2026-12-08). Drives the **protocol track** of the Onyx
 external review (`docs/audit/external-review-2026-12-onyx.md`). These are the
 ship-blockers for promoting the `v1.0.0-rc.*` prerelease to `v1.0.0`; the current
-prerelease tag target is **`v1.0.0-rc.2a`**.
+prerelease tag target is **`v1.0.0-rc.2`** (SemVer prerelease; D-8).
 
 Honest-scope invariant stands: NOT certified / accredited / audited. Every property
 below is re-verified at each change (project rule); formal models are updated in
