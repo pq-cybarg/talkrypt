@@ -60,8 +60,12 @@ high-entropy password regardless.
 ## Status / remaining work
 
 - ✅ Kemeleon encoding, ideal-cipher EKE, 3-message flow, descriptor mode + KSF, live
-  handshake wiring, and an EasyCrypt password-hiding proof — all merged, feature-gated,
-  tested (incl. the `oquake_decode` fuzz target for the peer-reachable parser).
-- ⏳ Tracked (not done): the full mutual-authentication / UC PAKE proof under a
-  programmable quantum ideal cipher; external review. See `docs/plans/0008-pq-pake.md`
-  and `docs/compliance/fv-gap.md` (row O-a).
+  handshake wiring, and **two** EasyCrypt reductions — password-hiding
+  (`formal/OquakePakePQ.ec`) and explicit authentication / online-only guessing
+  (`formal/OquakeAuthPQ.ec`) — all merged, feature-gated, tested (incl. the
+  `oquake_decode` fuzz target for the peer-reachable parser).
+- ⏳ Tracked (not done): the full **simulation-based UC PAKE** proof (BPR/UC composition)
+  under a **programmable quantum ideal cipher** (eprint 2025/458) — genuinely open; and
+  external review. The two mechanized properties above are the headline PAKE guarantees,
+  but they are standalone reductions, not the UC composition. See
+  `docs/plans/0008-pq-pake.md` and `docs/compliance/fv-gap.md` (row O-a).
