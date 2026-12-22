@@ -1,0 +1,101 @@
+# Plan 0009 — IETF PQ-PAKE alignment (draft-vos-cfrg-pqpake)
+
+Status: **planning / survey** (no code yet). Experimental track, feature `pq-pake`,
+off by default. Follows plan 0008 (OQUAKE+ as implemented) and the formal work in
+`docs/formal/oquake-uc-proof.md`. NOT certified / accredited / audited.
+
+## Why this exists
+
+talkrypt's `PasswordMode::OquakePlus` (plan 0008) was built as an **ideal-cipher EKE**
+(OCAKE-family) construction over Kemeleon-encoded ML-KEM. The CFRG draft
+`draft-vos-cfrg-pqpake` standardizes a **different, cleaner line** and three siblings we
+do not yet implement. This plan records the gap and a recommendation, so a future
+increment aligns talkrypt with the draft rather than drifting from it.
+
+## What the draft specifies (verified against the I-D text)
+
+| Construction | Kind | Built on | Notes |
+|---|---|---|---|
+| **OQUAKE** (§6) | balanced | ML-BUA-sKEM-1024/768 (a *splittable binary* KEM from ML-KEM via Kemeleon) + KDF; based on **Tempo** | Avoids an ideal cipher; Tempo replaces NoIC [ABJ25] to dodge ML-KEM rejection-sampling timing attacks |
+| **OQUAKE+** (§8.2) | **augmented (aPAKE)** | OQUAKE + ML-KEM-768/1024 password confirmation | PAKE→aPAKE transform §8.1 ([LLH24]/[Gu24]) |
+| **CPaceOQUAKE** (§7) | balanced, **hybrid** | sequential combiner [HR24] of CPace (X25519/P-384) ∘ OQUAKE | classical+PQ defense-in-depth |
+| **CPaceOQUAKE+** (§8.3) | augmented, hybrid | CPaceOQUAKE + hybrid-KEM (X-Wing / MLKEM1024-P384) confirmation | the "belt and suspenders" option |
+
+Security model (draft §11): **UC under the classical ROM** (realizes the standard UC
+PAKE functionality); **QROM is game-based only** — the standard UC functionality is *not*
+realized under quantum RO access ("a simulator cannot extract the password"), with [BJ26]
+proving game-based QROM security for a closely related protocol. Assumptions: D-MLWE,
+KEM IND-CCA, BUA-sKEM one-wayness/anonymity/public-key-uniformity, Kemeleon statistical
+distance ≤ 2⁻¹²⁸, KDF-as-RO. **No ideal cipher.**
+
+## Gap vs. talkrypt today
+
+1. **Construction shape.** Ours is EKE/ideal-cipher-flavoured; the draft's OQUAKE is
+   Tempo + splittable-KEM + KDF-RO. Same Kemeleon core, different masking/analysis. Ours
+   is proven classical-ROM-UC + game-based-QROM in `docs/formal/oquake-uc-proof.md`; the
+   draft's analysis is the citable external reference we should converge toward.
+2. **aPAKE transform.** Our password confirmation (`pc_k`, fail-closed) matches OQUAKE+'s
+   §8.1 augmentation in spirit; we should check it against the draft's exact transcript
+   and the [LLH24]/[Gu24] transform before claiming parity.
+3. **No hybrid PAKE.** We have no CPaceOQUAKE / CPaceOQUAKE+. talkrypt already runs a
+   mandatory X25519+ML-KEM hybrid in the *ratchet* (non-load-bearing EC half), so a
+   hybrid PAKE is philosophically consistent and low-marginal-cost.
+4. **Tempo timing fix.** The draft uses Tempo specifically so SampleNTT input is not
+   secret-dependent (rejection-sampling timing). Our implementation must be checked for
+   the same property (AUD-CT timing harness) regardless of which construction we keep.
+
+## Design intent: support ALL four as user-selectable modes
+
+Rather than converge on a single construction, talkrypt will **offer the whole
+draft-vos-cfrg-pqpake family as selectable password modes**, so an operator chooses by
+preference and threat model — the same philosophy as the suite registry and the
+PQ-pure/hybrid ratchet posture (user choice, one seam, honest trade-off labels). All ride
+the existing runtime-only `PasswordMode` seam (never encoded into the invite → no on-wire
+downgrade vector; the v8 invite stays byte-identical), and every mode is a distinct enum
+value behind the `pq-pake` feature:
+
+| `PasswordMode` | Draft | Posture | When to prefer |
+|---|---|---|---|
+| `Argon2Fold` *(default today)* | — | fold only | stable, audited-path default vs outsiders |
+| `OquakePlus` *(today)* | OQUAKE+ (EKE form) | PQ balanced→aug | current experimental PQ-PAKE |
+| `Oquake` | OQUAKE §6 (Tempo/sKEM) | PQ balanced | the standardized balanced form, no ideal cipher |
+| `OquakePlusStd` | OQUAKE+ §8.2 | PQ augmented | draft-exact aPAKE (port App. E vectors) |
+| `CpaceOquake` | CPaceOQUAKE §7 | hybrid balanced | classical+PQ defense-in-depth |
+| `CpaceOquakePlus` | CPaceOQUAKE+ §8.3 | hybrid augmented | highest-assurance, "belt and suspenders" |
+
+Each mode is independently fail-closed and feature-gated; selecting one a build wasn't
+compiled with refuses rather than falling through (as `OquakePlus` already does). A chosen
+default for a given deployment is an operator setting, not a protocol constant.
+
+## Increments (each gated, TDD + formal artifact first)
+
+- **I1 — `Oquake` (draft §6, Tempo/splittable-KEM form).** Add the standardized balanced
+  construction — BUA-sKEM + KDF-RO, no ideal cipher — as its own mode. Inherits the
+  draft's external analysis; our `OquakePlus` (EKE) stays, byte-reproducible, as a
+  separate choice.
+- **I2 — `OquakePlusStd` (draft §8.2).** Draft-exact aPAKE confirmation per §8.1
+  ([LLH24]/[Gu24]); port Appendix E test vectors as KATs. Validate our existing `pc_k`
+  confirmation against it.
+- **I3 — `CpaceOquake` / `CpaceOquakePlus` (draft §7/§8.3).** Sequential combiner [HR24]
+  of CPace(X25519/P-384) ∘ OQUAKE, with X-Wing confirmation for the augmented variant;
+  mirrors the ratchet's hybrid posture. The high-assurance options.
+- **I4 — Timing.** Run the AUD-CT harness over every mode; adopt Tempo's SampleNTT fix
+  wherever ML-KEM rejection-sampling sits on a secret-dependent path.
+- **I5 — Formal + selection UX.** Extend `docs/formal/oquake-uc-proof.md` + the EasyCrypt
+  artifacts to each added construction; pursue EasyPQC quantum-prover mechanization of the
+  O2H step. Surface the mode choice in the descriptor builder / desktop + TUI settings
+  with honest per-mode trade-off text (no certification claims).
+
+## Non-goals / guardrails
+
+- Stays **experimental and off by default**; the stable Argon2-fold password mode and the
+  v8 invite format remain byte-identical and the known-good rebuildable state.
+- No certification/compliance claims; honest-scope wording preserved.
+- Each increment is TDD + a formal artifact before code, per project convention.
+
+## References
+
+`draft-vos-cfrg-pqpake` (OQUAKE §6, CPaceOQUAKE §7, aPAKE §8, security §11, vectors
+App. E); [BJ26] game-based QROM; [ABJ25] NoIC; [HR24]/[LL24] sequential PAKE combiner;
+[LLH24]/[Gu24] PAKE→aPAKE; Kemeleon encoding draft. See also
+`docs/formal/oquake-uc-proof.md` and `docs/compliance/fv-gap.md` (O-a).

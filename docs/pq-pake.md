@@ -59,13 +59,25 @@ high-entropy password regardless.
 
 ## Status / remaining work
 
-- ✅ Kemeleon encoding, ideal-cipher EKE, 3-message flow, descriptor mode + KSF, live
-  handshake wiring, and **two** EasyCrypt reductions — password-hiding
-  (`formal/OquakePakePQ.ec`) and explicit authentication / online-only guessing
-  (`formal/OquakeAuthPQ.ec`) — all merged, feature-gated, tested (incl. the
-  `oquake_decode` fuzz target for the peer-reachable parser).
-- ⏳ Tracked (not done): the full **simulation-based UC PAKE** proof (BPR/UC composition)
-  under a **programmable quantum ideal cipher** (eprint 2025/458) — genuinely open; and
-  external review. The two mechanized properties above are the headline PAKE guarantees,
-  but they are standalone reductions, not the UC composition. See
-  `docs/plans/0008-pq-pake.md` and `docs/compliance/fv-gap.md` (row O-a).
+- ✅ Kemeleon encoding, EKE, 3-message flow, descriptor mode + KSF, live handshake
+  wiring, the `oquake_decode` fuzz target, and the **formal-security story**:
+  - **Classical ROM — UC-secure.** OQUAKE+ UC-realizes the standard PAKE functionality
+    `F_pwKE` via an RO-observing password-extracting simulator. Full written proof:
+    `docs/formal/oquake-uc-proof.md`; simulator-correctness hop mechanized in
+    `formal/OquakeUcPQ.ec`; the component reductions in `OquakePakePQ.ec`
+    (password-hiding), `OquakeAuthPQ.ec` (authentication), `ConfidentialityQROM.ec`
+    (KEM-DEM).
+  - **QROM — game-based**, verified three ways: the two reductions are straight-line /
+    no-reprogramming (O2H-liftable to the QROM); the sole quantum-robust assumption
+    (Kemeleon statistical uniformity ≤ 2⁻¹²⁸) is **empirically tested**
+    (`kemeleon::tests::encoding_statistically_near_uniform_qrom_assumption`); and the
+    computational assumptions (ML-KEM IND-CCA, KMAC/HKDF PRF) are standardized QROM
+    targets.
+- ⏳ Tracked (genuinely open): a **QROM-UC** result is *provably not achievable* for
+  `F_pwKE` (no quantum-RO password-extracting simulator — draft-vos-cfrg-pqpake §11.2);
+  any path needs a relaxed functionality (e.g. bare-PAKE, whose OQUAKE extension is
+  unpublished) or a different construction (see `docs/plans/0009-ietf-pqpake-alignment.md`).
+  Also tracked: full quantum-prover (EasyPQC) mechanization of O2H, in-file IND-CCA hops,
+  and external audit. (Correction: the barrier is RO password-extraction for the
+  Tempo/KDF-RO OQUAKE line talkrypt follows — *not* a "programmable ideal cipher"; that
+  was the CAKE/OCAKE line, eprint 2025/458.) See `docs/compliance/fv-gap.md` (row O-a).
