@@ -53,9 +53,65 @@ pub enum PasswordMode {
     /// outsiders, but an invite-holder can offline-guess at the Argon2 cost (L-1).
     #[default]
     Argon2Fold,
-    /// EXPERIMENTAL (feature `pq-pake`): run the OQUAKE+ PQ-PAKE so NO password-derived
-    /// value is offline-testable. Removes the offline oracle; see docs/plans/0008-pq-pake.md.
+    /// EXPERIMENTAL (feature `pq-pake`): talkrypt's original PQ-PAKE — an EKE/OCAKE-style
+    /// construction (ideal-cipher Feistel mask over a Kemeleon-encoded ML-KEM key) with
+    /// mutual key confirmation. Balanced. No password-derived value is offline-testable.
+    /// See docs/plans/0008-pq-pake.md and docs/formal/oquake-uc-proof.md.
     OquakePlus,
+    // --- draft-vos-cfrg-pqpake family (plan 0009), all balanced unless noted. Each is a
+    // distinct runtime-only mode (never encoded into the invite → no wire downgrade). A
+    // mode a build/implementation hasn't wired yet fails CLOSED (see
+    // `pake_support`) rather than falling through to a weaker path. ---
+    /// EXPERIMENTAL (feature `pq-pake`): the standardized **OQUAKE** balanced PAKE
+    /// (draft §6) — Tempo + splittable BUA-sKEM + KDF-as-RO, no ideal cipher. Plan 0009 I1.
+    Oquake,
+    /// EXPERIMENTAL (feature `pq-pake`): **OQUAKE+** augmented aPAKE (draft §8.2). In
+    /// talkrypt's host/joiner mapping the host stores a password VERIFIER (not the
+    /// password). Plan 0009 I2/I4.
+    OquakePlusStd,
+    /// EXPERIMENTAL (feature `pq-pake`): **CPaceOQUAKE** hybrid balanced PAKE (draft §7) —
+    /// sequential combiner of CPace (X25519) ∘ OQUAKE, classical+PQ defense-in-depth.
+    /// Plan 0009 I3.
+    CpaceOquake,
+    /// EXPERIMENTAL (feature `pq-pake`): **CPaceOQUAKE+** hybrid augmented aPAKE
+    /// (draft §8.3) — CpaceOquake + hybrid-KEM (X-Wing) confirmation, host stores a
+    /// verifier. The highest-assurance option. Plan 0009 I5.
+    CpaceOquakePlus,
+}
+
+impl PasswordMode {
+    /// True for every PAKE mode (everything except the legacy Argon2 fold). A PAKE mode
+    /// authenticates the password *inside the handshake* and deliberately keeps the
+    /// session root free of any offline-testable password material.
+    pub fn is_pake(self) -> bool {
+        !matches!(self, PasswordMode::Argon2Fold)
+    }
+
+    /// True for the AUGMENTED (aPAKE) modes, where the host stores a password VERIFIER
+    /// rather than the shared password (draft "+" variants; host-as-server mapping).
+    pub fn is_augmented(self) -> bool {
+        matches!(self, PasswordMode::OquakePlusStd | PasswordMode::CpaceOquakePlus)
+    }
+
+    /// Whether this mode's PAKE is actually wired in THIS build. Modes still being
+    /// implemented (plan 0009) return `false` so the engine can refuse them fail-closed
+    /// instead of silently weakening to a password-unbound handshake. `Argon2Fold` and the
+    /// original `OquakePlus` are the currently-wired options.
+    pub fn runtime_supported(self) -> bool {
+        matches!(self, PasswordMode::Argon2Fold | PasswordMode::OquakePlus)
+    }
+
+    /// Short stable label for errors/UX (never a certification claim).
+    pub fn label(self) -> &'static str {
+        match self {
+            PasswordMode::Argon2Fold => "Argon2Fold",
+            PasswordMode::OquakePlus => "OquakePlus",
+            PasswordMode::Oquake => "Oquake",
+            PasswordMode::OquakePlusStd => "OquakePlusStd",
+            PasswordMode::CpaceOquake => "CpaceOquake",
+            PasswordMode::CpaceOquakePlus => "CpaceOquakePlus",
+        }
+    }
 }
 
 impl ChannelPassword {
@@ -298,7 +354,7 @@ impl ChatDescriptor {
     /// touches the session root, so no password-derived value is offline-testable.
     #[cfg(feature = "pq-pake")]
     pub fn oquake_prk(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
-        if self.password_mode != PasswordMode::OquakePlus {
+        if !self.password_mode.is_pake() {
             return None;
         }
         let pw = self.password.as_ref()?;
@@ -359,11 +415,11 @@ impl ChatDescriptor {
             talkrypt_crypto::kdf::mac_kdf(&base, ANON_ROOT_SALT, b"require-anon", &mut a);
             base = a;
         }
-        // OquakePlus (plan 0008): the password authenticates via the OQUAKE+ PAKE in the
-        // handshake, NOT by folding into the root — so an OquakePlus channel's root is the
+        // Any PAKE mode (plan 0008/0009): the password authenticates via the PAKE in the
+        // handshake, NOT by folding into the root — so a PAKE channel's root is the
         // token/anon base, carrying NO offline-testable password material. The PAKE key is
         // mixed into the session root inside the handshake instead.
-        if self.password_mode == PasswordMode::OquakePlus {
+        if self.password_mode.is_pake() {
             return base;
         }
         match &self.password {
@@ -718,6 +774,41 @@ mod tests {
         // A wrong password yields a different prk.
         let wrong = a.with_password(Some(ChannelPassword::new("nope")));
         assert_ne!(*prk_a, *wrong.with_password_mode(PasswordMode::OquakePlus).oquake_prk().unwrap());
+    }
+
+    /// Plan 0009 selection seam: the whole PAKE family classifies correctly, every mode
+    /// is runtime-only (never on the wire), and `derive_root` omits the Argon2 fold for
+    /// EVERY PAKE mode (so the password binds via the PAKE, not the root) — which is why
+    /// the engine must fail-closed on an unwired mode (tested in engine::tests).
+    #[test]
+    fn pake_modes_classify_and_omit_root_fold() {
+        use PasswordMode::*;
+        for m in [Argon2Fold, OquakePlus, Oquake, OquakePlusStd, CpaceOquake, CpaceOquakePlus] {
+            assert_eq!(m.is_pake(), m != Argon2Fold, "{}", m.label());
+            assert!(!m.label().is_empty());
+        }
+        assert!(OquakePlusStd.is_augmented() && CpaceOquakePlus.is_augmented());
+        assert!(!Oquake.is_augmented() && !CpaceOquake.is_augmented() && !OquakePlus.is_augmented());
+        // Only the two wired modes report runtime support (the rest are plan 0009 pending).
+        assert!(Argon2Fold.runtime_supported() && OquakePlus.runtime_supported());
+        for m in [Oquake, OquakePlusStd, CpaceOquake, CpaceOquakePlus] {
+            assert!(!m.runtime_supported(), "{} must be unwired until implemented", m.label());
+        }
+        // derive_root (same descriptor / same invite token throughout — `sample()` picks a
+        // fresh random token each call, so the baseline is derived from `d` itself):
+        // Argon2Fold WITH a password FOLDS (differs from the no-password base); every PAKE
+        // mode returns the token/anon base (no offline-testable password material).
+        let d = sample().with_password(Some(ChannelPassword::new("pw")));
+        let base = d.clone().with_password(None).derive_root(); // no-password Argon2Fold = base
+        assert_ne!(d.derive_root(), base, "Argon2Fold must fold the password");
+        for m in [OquakePlus, Oquake, OquakePlusStd, CpaceOquake, CpaceOquakePlus] {
+            assert_eq!(
+                d.clone().with_password_mode(m).derive_root(),
+                base,
+                "{} root must omit the password fold",
+                m.label()
+            );
+        }
     }
 
     #[test]
