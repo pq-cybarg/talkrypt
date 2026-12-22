@@ -42,6 +42,7 @@ easycrypt:
 	$(EASYCRYPT) compile LeafSigDeriveUnlink.ec
 	$(EASYCRYPT) compile OquakePakePQ.ec
 	$(EASYCRYPT) compile OquakeAuthPQ.ec
+	$(EASYCRYPT) compile OquakeUcPQ.ec
 
 clean:
 	rm -f *.checked *.krml *.eco

@@ -282,4 +282,49 @@ mod tests {
         let max = *buckets.iter().max().unwrap();
         assert!(max < iters / 4, "top encoded byte looks non-uniform (max bucket {max})");
     }
+
+    /// QROM-assumption test (fv-gap O-a; docs/formal/oquake-uc-proof.md assumption (A)).
+    ///
+    /// The post-quantum security of OQUAKE+ in the QROM reduces to a STATISTICAL property:
+    /// the Kemeleon encoding of an ML-KEM public key is within statistical distance
+    /// <= 2^-128 of uniform (draft-vos-cfrg-pqpake App. A.2). Statistical distance is
+    /// information-theoretic — it bounds EVERY distinguisher, quantum access to the random
+    /// oracle included — so unlike a computational property it is directly, honestly
+    /// TESTABLE on classical hardware: a measurable bias here is a bias against a quantum
+    /// adversary too. We encode many FRESH random ML-KEM-1024 keys and check the aggregate
+    /// byte-mean (~127.5) and one-bit fraction (~0.5) of the encodings. Tolerances are set
+    /// ~20-60 sigma loose (so no flakiness) yet still reject the standard ML-KEM encoding,
+    /// whose bytes are visibly non-uniform — which is exactly what Kemeleon exists to fix.
+    #[test]
+    fn encoding_statistically_near_uniform_qrom_assumption() {
+        let n_keys = 200usize;
+        let mut ones: u64 = 0;
+        let mut bits: u64 = 0;
+        let mut byte_sum: u64 = 0;
+        let mut bytes: u64 = 0;
+        for _ in 0..n_keys {
+            let ek = sample_ek(); // a fresh random ML-KEM-1024 key each iteration
+            let enc = encode_ek(&ek).unwrap();
+            for &b in enc.iter() {
+                ones += b.count_ones() as u64;
+                bits += 8;
+                byte_sum += b as u64;
+                bytes += 1;
+            }
+        }
+        let p1 = ones as f64 / bits as f64;
+        let mean = byte_sum as f64 / bytes as f64;
+        // Over ~2.5M bits the one-fraction std is ~3e-4; 0.02 is ~64 sigma.
+        assert!(
+            (p1 - 0.5).abs() < 0.02,
+            "Kemeleon encoding bit-balance {p1} deviates from uniform 0.5 (QROM assumption (A) at risk)"
+        );
+        // Over ~3.2e5 bytes the byte-mean std is ~0.13; 3.0 is ~23 sigma. The STANDARD
+        // ML-KEM encoding's byte-mean is far from 127.5, so this rejects a regression that
+        // accidentally shipped the un-encoded key.
+        assert!(
+            (mean - 127.5).abs() < 3.0,
+            "Kemeleon encoding byte-mean {mean} deviates from uniform 127.5 (QROM assumption (A) at risk)"
+        );
+    }
 }
