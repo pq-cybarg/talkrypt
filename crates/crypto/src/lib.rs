@@ -42,6 +42,10 @@ pub mod oquake;
 /// (plan 0009). Built on vetted curve25519-dalek group ops.
 #[cfg(feature = "pq-pake")]
 pub mod cpace;
+/// Experimental (feature `pq-pake`): CpaceOquake — the sequential CPace ∘ OQUAKE hybrid
+/// PAKE (plan 0009 §7). CPace is the classical half; OQUAKE (ML-KEM) carries PQ security.
+#[cfg(feature = "pq-pake")]
+pub mod cpace_oquake;
 pub mod mls;
 pub mod noise;
 pub mod ratchet;

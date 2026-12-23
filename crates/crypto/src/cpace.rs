@@ -194,6 +194,18 @@ pub fn start(profile: Profile, prk: &[u8], ci: &[u8], sid: &[u8], ad: &[u8]) -> 
 /// reject a degenerate `K`, and derive the 32-byte ISK over the symmetric transcript.
 /// Fails closed (typed error) on an invalid peer point or identity `K`.
 pub fn finish(state: &CpaceState, peer_y: &[u8], peer_ad: &[u8]) -> Result<Zeroizing<[u8; ISK_LEN]>> {
+    Ok(finish_ex(state, peer_y, peer_ad)?.0)
+}
+
+/// Like [`finish`], but also returns the symmetric CPace **transcript hash** `th1`
+/// (a 32-byte `hash::fingerprint` of `transcript_oc`). The sequential combiner (plan 0009
+/// `CpaceOquake`, draft §7) uses `th1` as the second-stage OQUAKE session id and binds it
+/// into the final key. Both peers compute the same `th1`.
+pub fn finish_ex(
+    state: &CpaceState,
+    peer_y: &[u8],
+    peer_ad: &[u8],
+) -> Result<(Zeroizing<[u8; ISK_LEN]>, [u8; 32])> {
     let peer = decode_point(peer_y)?;
     let k_point = peer * *state.y_scalar;
     if k_point == RistrettoPoint::default() {
@@ -205,16 +217,17 @@ pub fn finish(state: &CpaceState, peer_y: &[u8], peer_ad: &[u8]) -> Result<Zeroi
     let ours = lv_cat(&[&state.our_y, &state.ad]);
     let theirs = lv_cat(&[peer_y, peer_ad]);
     let transcript = o_cat(&ours, &theirs);
+    let th1 = crate::hash::fingerprint::<32>(&[&transcript]);
 
-    // ISK = H( lv_cat(DSI_ISK, sid, K) || transcript ). DSI_ISK is already the full
-    // "CPace255_ISK" label (draft B.3 shows the 0x0c/12-byte prefix) — do NOT re-suffix it.
+    // ISK = H( lv_cat(DSI_ISK, sid, K) || transcript ). DSI_ISK is the full
+    // "CPaceRistretto255_ISK" label (draft §7.2: G.DSI || "_ISK") — do NOT re-suffix it.
     let mut isk_input = lv_cat(&[DSI_ISK, &state.sid, &*k]);
     isk_input.extend_from_slice(&transcript);
 
     let full = hash64(state.profile, &isk_input);
     let mut isk = Zeroizing::new([0u8; ISK_LEN]);
     isk.copy_from_slice(&full[..ISK_LEN]);
-    Ok(isk)
+    Ok((isk, th1))
 }
 
 #[cfg(test)]
