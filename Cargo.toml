@@ -28,6 +28,10 @@ hkdf = "0.12"
 tiny-keccak = { version = "2", features = ["kmac"] }
 aes-gcm = "0.10"
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
+# Ristretto255 group ops for the CPace classical PAKE half (plan 0009, feature pq-pake).
+# Pinned by [patch.crates-io] below to the patched 5.1.0 (RUSTSEC-2026-0620). Classical,
+# NON-load-bearing: contributes no PQ security.
+curve25519-dalek = { version = "5", features = ["zeroize"] }
 ml-kem = { version = "0.2", features = ["deterministic"] }
 ml-dsa = "0.1"
 # support

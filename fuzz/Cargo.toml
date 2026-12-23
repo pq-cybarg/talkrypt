@@ -125,5 +125,11 @@ path = "fuzz_targets/oquake_decode.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "cpace_decode"
+path = "fuzz_targets/cpace_decode.rs"
+test = false
+doc = false
+
 [profile.release]
 debug = 1

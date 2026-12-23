@@ -37,6 +37,11 @@ pub mod mem;
 /// encoding (plan 0008). Off by default; builds on [`kemeleon`].
 #[cfg(feature = "pq-pake")]
 pub mod oquake;
+/// Experimental (feature `pq-pake`): CPace balanced PAKE over Ristretto255 — the CLASSICAL
+/// (non-post-quantum, non-load-bearing) half of the hybrid `CpaceOquake*` password modes
+/// (plan 0009). Built on vetted curve25519-dalek group ops.
+#[cfg(feature = "pq-pake")]
+pub mod cpace;
 pub mod mls;
 pub mod noise;
 pub mod ratchet;
