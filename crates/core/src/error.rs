@@ -21,6 +21,12 @@ pub enum CoreError {
     RequiresAnonymizingTransport,
     #[error("not in the group yet (still joining)")]
     GroupNotReady,
+    /// Plan 0009: the descriptor selected a PAKE password mode that this build has not
+    /// wired yet (or that needs a feature it was not compiled with). Refused fail-closed
+    /// before any dial/handshake rather than silently weakening to a password-unbound
+    /// path. The string is the mode label.
+    #[error("password mode '{0}' is not supported by this build (not yet implemented or feature disabled)")]
+    UnsupportedPasswordMode(&'static str),
     #[error("unknown crypto suite '{0}'; enable this suite to join this chat")]
     UnknownSuite(String),
     #[error("registry rejected the request: {0}")]

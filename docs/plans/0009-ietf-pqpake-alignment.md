@@ -44,6 +44,23 @@ distance ≤ 2⁻¹²⁸, KDF-as-RO. **No ideal cipher.**
    secret-dependent (rejection-sampling timing). Our implementation must be checked for
    the same property (AUD-CT timing harness) regardless of which construction we keep.
 
+## Decision (locked)
+
+Build the **whole family as user-selectable modes**, **including** the augmented ("+")
+variants via a host-stores-verifier mapping made **optional** on the descriptor. The
+balanced modes are implemented first (they fit talkrypt's shared-password model directly);
+the augmented modes are a follow-up that adds the optional verifier to the host/join path.
+
+**Increment A (this PR) — the selection seam, fail-closed.** `PasswordMode` now exposes the
+full family (`Oquake`, `OquakePlusStd`, `CpaceOquake`, `CpaceOquakePlus`) alongside the
+existing `Argon2Fold`/`OquakePlus`, with `is_pake()`/`is_augmented()`/`runtime_supported()`/
+`label()`. `derive_root` omits the Argon2 fold for *every* PAKE mode; `oquake_prk` derives a
+prk for every PAKE mode. Crucially, the engine now **refuses any PAKE mode that is not wired
+in this build** (feature off, or not yet implemented) *before* dialing/listening
+(`CoreError::UnsupportedPasswordMode`) — closing a latent fail-open where a PAKE mode without
+the `pq-pake` feature would have produced a password-unbound root. Only `Argon2Fold` and
+`OquakePlus` report `runtime_supported` today; the rest land in B–F below.
+
 ## Design intent: support ALL four as user-selectable modes
 
 Rather than converge on a single construction, talkrypt will **offer the whole

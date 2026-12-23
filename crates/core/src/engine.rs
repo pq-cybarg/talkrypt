@@ -2072,6 +2072,7 @@ impl Core {
 
     /// Start accepting inbound connections (spawns a background accept loop).
     pub async fn host(&self) -> Result<Endpoint> {
+        ensure_password_mode_supported(&self.inner.descriptor)?;
         let listener = self.inner.transport.listen().await?;
         let endpoint = listener.endpoint();
         let inner = self.inner.clone();
@@ -2154,6 +2155,9 @@ impl Core {
         if self.inner.descriptor.require_anon && !self.inner.transport.is_anonymizing() {
             return Err(crate::error::CoreError::RequiresAnonymizingTransport);
         }
+        // Plan 0009: refuse a PAKE password mode this build hasn't wired (or needs a
+        // feature it lacks) BEFORE dialing — fail-closed, never a password-unbound root.
+        ensure_password_mode_supported(&self.inner.descriptor)?;
         // F-26: bound the dial and the first-handshake round-trip (both go to the
         // attacker-nameable socket) so a stalling endpoint can't hang us forever.
         let mut stream = tokio::time::timeout(
@@ -3821,6 +3825,30 @@ async fn route(inner: &Arc<Inner>, frame: Frame, to: Route) {
 /// eager presentation from the responder would be dropped. The initiator
 /// presents immediately (it sends first); the responder presents *reactively*
 /// from the reader loop, right after its session becomes send-ready.
+/// Plan 0009 fail-closed gate: a PAKE password mode must be both (a) compiled in — the
+/// `pq-pake` feature — and (b) actually wired in this build (`runtime_supported`). Because
+/// `derive_root` omits the Argon2 fold for EVERY PAKE mode (`is_pake`), letting an
+/// unwired/feature-off PAKE mode proceed would produce a PASSWORD-UNBOUND root (fail-open).
+/// We refuse here, before any dial/listen, with a clear error. `Argon2Fold` always passes.
+fn ensure_password_mode_supported(desc: &ChatDescriptor) -> Result<()> {
+    let m = desc.password_mode;
+    if !m.is_pake() {
+        return Ok(());
+    }
+    #[cfg(not(feature = "pq-pake"))]
+    {
+        // No PAKE is compiled in: refuse any PAKE mode rather than drop the password bind.
+        return Err(crate::error::CoreError::UnsupportedPasswordMode(m.label()));
+    }
+    #[cfg(feature = "pq-pake")]
+    {
+        if !m.runtime_supported() {
+            return Err(crate::error::CoreError::UnsupportedPasswordMode(m.label()));
+        }
+        Ok(())
+    }
+}
+
 fn register(inner: &Arc<Inner>, stream: Box<dyn Stream>, hs: HandshakeResult, is_initiator: bool) {
     let (writer, reader) = stream.into_split();
     let fingerprint = hs.peer_identity.fingerprint();
@@ -6030,6 +6058,35 @@ mod tests {
             .await
             .expect("accept loop blocked head-of-line by a stalling peer (M-2 regression)")
             .expect("joiner handshake should succeed");
+    }
+
+    /// The engine refuses a PAKE password mode it hasn't wired (or that needs a feature
+    /// it lacks) BEFORE any dial/listen — fail-closed, never a password-unbound channel.
+    /// `Oquake` is not yet wired; both host() and connect() must reject it. Holds in the
+    /// default build (no `pq-pake`), where the guard refuses every PAKE mode.
+    #[tokio::test]
+    async fn unwired_pake_mode_is_refused_fail_closed() {
+        use crate::descriptor::{ChannelPassword, PasswordMode};
+        use crate::error::CoreError;
+        let fabric = LoopbackFabric::new();
+        let desc = ChatDescriptor::new(
+            TopologyKind::P2P,
+            Persistence::Ephemeral,
+            DEFAULT_SUITE_ID,
+            vec![],
+            "#p9",
+        )
+        .with_password(Some(ChannelPassword::new("pw")))
+        .with_password_mode(PasswordMode::Oquake);
+        let (core, _rx) = core_on(&fabric, "host", &desc);
+        match core.host().await {
+            Err(CoreError::UnsupportedPasswordMode(_)) => {}
+            other => panic!("host accepted an unwired PAKE mode: {other:?}"),
+        }
+        match core.connect("nowhere").await {
+            Err(CoreError::UnsupportedPasswordMode(_)) => {}
+            other => panic!("connect accepted an unwired PAKE mode: {other:?}"),
+        }
     }
 
     // A viewer stricter than the chat baseline withholds the tint though the chat bar
