@@ -44,6 +44,42 @@ distance ≤ 2⁻¹²⁸, KDF-as-RO. **No ideal cipher.**
    secret-dependent (rejection-sampling timing). Our implementation must be checked for
    the same property (AUD-CT timing harness) regardless of which construction we keep.
 
+## Design decisions (locked)
+
+- **PAKEs are OUT OF SCOPE for CNSA 2.0 and FIPS.** Neither specifies or approves any
+  PAKE. So **no certification/compliance claim attaches to these PAKE constructions** —
+  only their component primitives are CNSA-set (ML-KEM-1024, SHA-384 / SHA3-384,
+  AES-256-GCM, KMAC256). Honest-scope wording must say exactly this; a PAKE mode is never
+  described as "CNSA 2.0" or "FIPS" anything.
+- **Hashing uses the project seam, never SHA-512.** All PAKE hashing goes through
+  `talkrypt_crypto::hash::fingerprint` (SHA3-384 default / SHA-384 under `cnsa-sha2`) and
+  `kdf::mac_kdf` (KMAC256 / HKDF-SHA384). SHA-384 is CNSA-2.0-allowable; the project uses
+  one hash methodology everywhere and these modes follow it.
+- **Consequence — talkrypt profiles, not draft-wire-interop.** Because we use the project
+  hash rather than the drafts' SHA-512, our OQUAKE/CPace are **talkrypt profiles**: NOT
+  byte-compatible with the IETF `*-SHA512` suites' published KATs and NOT interop-tested
+  with other implementations (both talkrypt peers run the same code). The correctness gate
+  is therefore (a) protocol self-consistency (both parties agree; wrong password /
+  tampered transcript fails closed), (b) an **internal byte-KAT lock** pinning each
+  construction's own outputs (as `kdf_known_answer_lock` does), and (c) a fuzz target on
+  every attacker-reachable decoder.
+- **Classical half = CPace over Ristretto255.** Implemented on the already-vetted
+  `curve25519-dalek 5.1` group ops (`from_uniform_bytes` hash-to-group, `mul_base`,
+  `from_bytes_mod_order_wide`) with the 64 uniform bytes produced by the hash — so NO
+  hand-rolled Elligator2. Ristretto (not X25519) specifically to avoid hand-rolling the
+  Montgomery map. CPace is CLASSICAL and NON-LOAD-BEARING: it contributes zero PQ security
+  (like the ratchet's X25519 half); the PQ guarantee rests entirely on OQUAKE.
+- **Two selectable HASH PROFILES (same group).** The construction is parameterized by a
+  profile that fixes only the hash:
+  - **`Talkrypt`** — the project seam (SHA3-384 / SHA-384, KMAC256 / HKDF-SHA384). The
+    CNSA-set-primitive default; gated by self-consistency + an internal byte-KAT lock.
+  - **`Draft`** — SHA-512, i.e. the EXACT `CPACE-RISTRETTO255-SHA512` suite. Byte-interop
+    with other implementations AND verifiable against the draft's **published KATs**
+    (Appendix B.3) — the strongest correctness gate. `sha2::Sha512` is already in-tree.
+  Both are offered so an operator chooses CNSA-hash consistency vs. draft interoperability.
+  The profile, like the mode, is runtime-only (never on the wire within a talkrypt chat;
+  both peers agree out of band) and carries no certification claim.
+
 ## Decision (locked)
 
 Build the **whole family as user-selectable modes**, **including** the augmented ("+")

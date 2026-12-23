@@ -10963,6 +10963,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "aws-lc-rs",
  "crypto-bigint",
+ "curve25519-dalek",
  "hkdf 0.12.4",
  "libc",
  "ml-dsa",
