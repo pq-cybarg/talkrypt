@@ -68,6 +68,46 @@ vectors from `draft-vos-cfrg-pqpake`, and the key-split details from CHIC / NoIC
 (eprint 2025/231) + Tempo (eprint 2025/1399). Implement against the vectors, iterating
 locally as with CPace B.3.
 
+## Construction, extracted from draft §4.2 + §6 (implement to this)
+
+KDF = **HKDF-SHA-256** (recommended config, §9.2); `DST` = SHA3-256 of the config id
+(e.g. `oquake-mlbuaskem1024` DST = `3517debdf9fd6dac46bba0ed2c44cd88ed54aa24f66da1d3dbd044108382279c`).
+`TH(label, f1..fn) = HKDF.Extract(DST || "TH-" || label, lv(f1) || … || lv(fn))`.
+
+**ML-BUA-sKEM (§4.2).** Uniform pk = Kemeleon-encoded ek (Npk = 1596 for ML-KEM-1024).
+`Split`: `ut = pk[..Nt]` (Nt = Npk-32 = 1564, secret-dependent), `rho = pk[Nt..]` (32,
+public). `Combine(ut,rho) = ut || rho`. `Encaps` = `Kemeleon.DecodeEk(pk)` then
+`ML-KEM.Encaps`; `Decaps` unchanged. (Our `kemeleon::encode_ek` already yields
+`VectorEncode(t) (1564) || rho (32)`, so Split is a byte split at 1564.)
+
+**OQUAKE.Init (client → msg1), §6.1.**
+- `prk_ePRS = HKDF.Extract(DST || "OQUAKE-context", lv(PRS) || lv(public_context) || lv(secret_context))`
+  (balanced: `secret_context` empty; it is non-empty only for the CpaceOquake/aPAKE stage-2).
+- `effective_PRS = HKDF.Expand(prk_ePRS, DST || "effective_PRS", Nkey)`.
+- `(dk, ek) = BUA-sKEM.KeyGen()`; `(ut, rho) = Split(ek)`; `r = random(Nr)`.
+- `prk_T_pad = HKDF.Extract(effective_PRS, DST || "OQUAKE" || rho || r)`;
+  `T_pad = HKDF.Expand(prk_T_pad, DST || "T_pad", Nt)`; `T = XOR(ut, T_pad)`.
+- `prk_s_pad = HKDF.Extract(effective_PRS, DST || "OQUAKE" || rho || T)`;
+  `s_pad = HKDF.Expand(prk_s_pad, DST || "s_pad", Nr)`; `s = XOR(r, s_pad)`.
+- `msg1 = (s, T, rho)`.
+
+**OQUAKE.Respond (server → msg2), §6.2.** Recompute `s_pad` (from `rho||T`) → `r = XOR(s,
+s_pad)`; recompute `T_pad` (from `rho||r`) → `ut = XOR(T, T_pad)`; `pk = Combine(ut, rho)`;
+`(k, ct) = Encaps(pk)`.
+- `prk_sk = HKDF.Extract(effective_PRS, DST || "OQUAKE" || s || T || rho || pk || ct || k)`.
+- `h = HKDF.Expand(prk_sk, DST || "confirm", Nkc)`; `key = HKDF.Expand(prk_sk, DST || "key", Nkey)`.
+- `msg2 = (ct, h)`; `th = TH("OQUAKE", public_context, s, T, rho, ct, h)`.
+
+**OQUAKE.Finish (client), §6.3.** `th = TH(...)`; `k = BUA-sKEM.Decaps(ct, dk)` (on error →
+return `random(Nkey)`, fail-closed, no raise); rebuild `prk_sk`; if `h != h_expected` →
+`random(Nkey)`; else `key = HKDF.Expand(prk_sk, DST || "key", Nkey)`.
+
+Note the Extract salt-vs-ikm orderings above are the natural reading; resolve any residual
+ambiguity by **iterating against the Appendix E.3 vectors** (PRS `"password"`, keygen_seed
+`8f303d58…628b760a`, oquake_key `eb971c49…4ea93b41`) exactly as CPace was matched to B.3.
+New deps for the Draft profile: `hkdf` + `sha2` (SHA-256), `sha3` (SHA3-256 for DST),
+enabled under `pq-pake`.
+
 ## References
 
 - Tempo — [eprint 2025/1399](https://eprint.iacr.org/2025/1399) (ML-KEM→PAKE compiler,
