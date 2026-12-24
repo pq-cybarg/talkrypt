@@ -2101,28 +2101,14 @@ impl Core {
                 // cannot block the accept loop head-of-line for every other peer.
                 tokio::spawn(async move {
                     let _permit = permit; // released on task exit, freeing the slot
-                    // OQUAKE+ (plan 0008): a password-gated OquakePlus channel
-                    // authenticates the password via the PAKE in the handshake; `None`
-                    // otherwise.
-                    #[cfg(feature = "pq-pake")]
-                    let pake = inner.descriptor.oquake_prk();
-                    #[cfg(feature = "pq-pake")]
-                    let pake_ref = pake.as_deref().map(|k| k.as_slice());
-                    #[cfg(not(feature = "pq-pake"))]
-                    let pake_ref: Option<&[u8]> = None;
-                    // Onyx M-2 / F-26: bound the inbound handshake too. The connect
-                    // side already times out (F-26); the host side previously did not,
-                    // so a stalling peer could pin a handshake task (and its slot)
-                    // indefinitely. Mirror CONNECT_TIMEOUT here.
+                    // Dispatch on the password mode (plan 0008/0009): CpaceOquake runs a
+                    // combiner pre-phase + root mix, OquakePlus the in-flight EKE PAKE,
+                    // others a plain handshake. Onyx M-2 / F-26: bound the inbound
+                    // handshake (incl. the pre-phase) with CONNECT_TIMEOUT so a stalling
+                    // peer can't pin a handshake task (and its slot) indefinitely.
                     let hs = tokio::time::timeout(
                         CONNECT_TIMEOUT,
-                        handshake::respond(
-                            stream.as_mut(),
-                            &inner.identity,
-                            inner.suite.as_ref(),
-                            inner.root0,
-                            pake_ref,
-                        ),
+                        mode_handshake(&inner, stream.as_mut(), false),
                     )
                     .await;
                     match hs {
@@ -2166,22 +2152,12 @@ impl Core {
         )
         .await
         .map_err(|_| crate::error::CoreError::Handshake("dial timed out"))??;
-        // OQUAKE+ (plan 0008): supply the PAKE prk for an OquakePlus password channel.
-        #[cfg(feature = "pq-pake")]
-        let pake = self.inner.descriptor.oquake_prk();
-        #[cfg(feature = "pq-pake")]
-        let pake_ref = pake.as_deref().map(|k| k.as_slice());
-        #[cfg(not(feature = "pq-pake"))]
-        let pake_ref: Option<&[u8]> = None;
+        // Dispatch on the password mode (plan 0008/0009): CpaceOquake runs the combiner
+        // pre-phase + root mix, OquakePlus the in-flight EKE PAKE, others a plain
+        // handshake. Bounded by CONNECT_TIMEOUT (F-26), pre-phase included.
         let hs = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            handshake::initiate(
-                stream.as_mut(),
-                &self.inner.identity,
-                self.inner.suite.as_ref(),
-                self.inner.root0,
-                pake_ref,
-            ),
+            mode_handshake(&self.inner, stream.as_mut(), true),
         )
         .await
         .map_err(|_| crate::error::CoreError::Handshake("handshake timed out"))??;
@@ -3846,6 +3822,99 @@ fn ensure_password_mode_supported(desc: &ChatDescriptor) -> Result<()> {
             return Err(crate::error::CoreError::UnsupportedPasswordMode(m.label()));
         }
         Ok(())
+    }
+}
+
+/// Plan 0009 C-wire: mix the CpaceOquake combined PAKE key into `root0` so it propagates
+/// into the handshake's transcript-bound root (and hence the M-1 key-confirmation MAC) —
+/// a PAKE-key mismatch then fails the handshake closed.
+#[cfg(feature = "pq-pake")]
+fn mix_cpaceoquake_root(root0: &[u8; 32], k: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    talkrypt_crypto::kdf::mac_kdf(root0, k, b"talkrypt-cpaceoquake-root-mix-v1", &mut out);
+    out
+}
+
+/// Plan 0009 C-wire: drive the `cpace_oquake` sequential combiner over the stream as a
+/// PRE-PHASE (before the identity handshake), returning the 32-byte combined key. CPace's
+/// `Ya`/`Yb` and the three OQUAKE messages are exchanged in the fixed order
+/// Ya → Yb → msg1 → msg2 → msg3, so there is no send/recv deadlock. A wrong password fails
+/// closed here (OQUAKE key confirmation) before any identity material is exchanged.
+#[cfg(feature = "pq-pake")]
+async fn run_cpace_oquake_prephase(
+    stream: &mut dyn talkrypt_transport::Stream,
+    initiator: bool,
+    prs: &[u8],
+    sid: &[u8],
+) -> Result<[u8; 32]> {
+    use talkrypt_crypto::cpace::Profile;
+    use talkrypt_crypto::cpace_oquake as co;
+    let ci = b"talkrypt-cpaceoquake-v1";
+    let auth = |_| crate::error::CoreError::PeerAuthFailed;
+    if initiator {
+        let (mut st, ya) = co::initiator_start(Profile::Talkrypt, prs, ci, sid, b"I");
+        stream.send_frame(&ya).await?;
+        let yb = stream.recv_frame().await?;
+        let msg1 = co::initiator_recv_yb(&mut st, &yb, b"R").map_err(auth)?;
+        stream.send_frame(&msg1).await?;
+        let msg2 = stream.recv_frame().await?;
+        let (k, msg3) = co::initiator_recv_msg2(&st, &msg2).map_err(auth)?;
+        stream.send_frame(&msg3).await?;
+        Ok(*k)
+    } else {
+        let (mut st, yb) = co::responder_start(Profile::Talkrypt, prs, ci, sid, b"R");
+        let ya = stream.recv_frame().await?;
+        stream.send_frame(&yb).await?;
+        co::responder_recv_ya(&mut st, &ya, b"I").map_err(auth)?;
+        let msg1 = stream.recv_frame().await?;
+        let msg2 = co::responder_recv_msg1(&mut st, &msg1).map_err(auth)?;
+        stream.send_frame(&msg2).await?;
+        let msg3 = stream.recv_frame().await?;
+        let k = co::responder_recv_msg3(&st, &msg3).map_err(auth)?;
+        Ok(*k)
+    }
+}
+
+/// Run the identity handshake for `inner`'s password mode: for `CpaceOquake`, run the
+/// combiner pre-phase and mix its key into the root; for `OquakePlus`, pass the in-flight
+/// PAKE prk; otherwise a plain handshake. One place so connect() and the accept loop agree.
+async fn mode_handshake(
+    inner: &Arc<Inner>,
+    stream: &mut dyn talkrypt_transport::Stream,
+    initiator: bool,
+) -> Result<HandshakeResult> {
+    #[cfg(feature = "pq-pake")]
+    {
+        use crate::descriptor::PasswordMode;
+        let mode = inner.descriptor.password_mode;
+        if mode == PasswordMode::CpaceOquake {
+            if let Some(prs) = inner.descriptor.oquake_prk() {
+                let k = run_cpace_oquake_prephase(stream, initiator, &*prs, &inner.root0).await?;
+                let root_eff = mix_cpaceoquake_root(&inner.root0, &k);
+                return if initiator {
+                    handshake::initiate(stream, &inner.identity, inner.suite.as_ref(), root_eff, None).await
+                } else {
+                    handshake::respond(stream, &inner.identity, inner.suite.as_ref(), root_eff, None).await
+                };
+            }
+        }
+        // OquakePlus uses the in-flight EKE PAKE prk; every other mode has none here.
+        let pake = inner.descriptor.oquake_prk();
+        let pake_ref =
+            if mode == PasswordMode::OquakePlus { pake.as_deref().map(|k| k.as_slice()) } else { None };
+        return if initiator {
+            handshake::initiate(stream, &inner.identity, inner.suite.as_ref(), inner.root0, pake_ref).await
+        } else {
+            handshake::respond(stream, &inner.identity, inner.suite.as_ref(), inner.root0, pake_ref).await
+        };
+    }
+    #[cfg(not(feature = "pq-pake"))]
+    {
+        if initiator {
+            handshake::initiate(stream, &inner.identity, inner.suite.as_ref(), inner.root0, None).await
+        } else {
+            handshake::respond(stream, &inner.identity, inner.suite.as_ref(), inner.root0, None).await
+        }
     }
 }
 
@@ -6087,6 +6156,46 @@ mod tests {
             Err(CoreError::UnsupportedPasswordMode(_)) => {}
             other => panic!("connect accepted an unwired PAKE mode: {other:?}"),
         }
+    }
+
+    /// Plan 0009 C-wire: two engines sharing a CpaceOquake password channel complete the
+    /// combiner pre-phase + identity handshake end-to-end and exchange a message; a joiner
+    /// with the WRONG password fails closed (the pre-phase OQUAKE confirmation rejects, so
+    /// connect errors). Requires the `pq-pake` feature (the mode is gated).
+    #[cfg(feature = "pq-pake")]
+    #[tokio::test]
+    async fn cpaceoquake_password_handshake_end_to_end() {
+        use crate::descriptor::{ChannelPassword, PasswordMode};
+        let fabric = LoopbackFabric::new();
+        let desc = ChatDescriptor::new(
+            TopologyKind::P2P,
+            Persistence::Ephemeral,
+            DEFAULT_SUITE_ID,
+            vec![],
+            "#co",
+        )
+        .with_password(Some(ChannelPassword::new("shared-oob-password")))
+        .with_password_mode(PasswordMode::CpaceOquake);
+
+        let (host, mut host_rx) = core_on(&fabric, "host", &desc);
+        host.host().await.unwrap();
+
+        // Correct password: full handshake succeeds and a message flows.
+        let (joiner, _jr) = core_on(&fabric, "joiner", &desc);
+        joiner.connect("host").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        joiner.send("hi over cpaceoquake").await.unwrap();
+        assert_eq!(next_message(&mut host_rx).await.0, "hi over cpaceoquake");
+
+        // Wrong password (same invite token, same mode): the pre-phase fails closed.
+        let wrong = desc
+            .clone()
+            .with_password(Some(ChannelPassword::new("not-the-password")));
+        let (bad, _br) = core_on(&fabric, "badjoiner", &wrong);
+        assert!(
+            bad.connect("host").await.is_err(),
+            "a wrong CpaceOquake password must fail the handshake closed"
+        );
     }
 
     // A viewer stricter than the chat baseline withholds the tint though the chat bar

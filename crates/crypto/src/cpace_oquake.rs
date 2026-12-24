@@ -76,6 +76,7 @@ pub struct Responder {
     cpace: CpaceState,
     key1: Option<Zeroizing<[u8; 32]>>,
     th1: Option<[u8; 32]>,
+    eff_prk: Option<Zeroizing<[u8; 32]>>,
     oq_pending: Option<OquakeServerPending>,
     msg1: Vec<u8>,
     msg2: Vec<u8>,
@@ -122,6 +123,7 @@ pub fn responder_start(
             cpace: st,
             key1: None,
             th1: None,
+            eff_prk: None,
             oq_pending: None,
             msg1: Vec::new(),
             msg2: Vec::new(),
@@ -143,19 +145,23 @@ pub fn initiator_recv_yb(i: &mut Initiator, yb: &[u8], peer_ad: &[u8]) -> Result
     Ok(msg1)
 }
 
-/// Responder step on the peer's `Ya` and OQUAKE `msg1`: finish CPace, derive the stage-2
-/// prk, run OQUAKE server. Returns `msg2` to send.
-pub fn responder_recv_ya_msg1(
-    r: &mut Responder,
-    ya: &[u8],
-    peer_ad: &[u8],
-    msg1: &[u8],
-) -> Result<Vec<u8>> {
+/// Responder step on the peer's CPace `Ya`: finish CPace and derive the stage-2 OQUAKE
+/// prk. (Split from `msg1` handling for the on-wire order Ya → Yb → msg1 → msg2 → msg3.)
+pub fn responder_recv_ya(r: &mut Responder, ya: &[u8], peer_ad: &[u8]) -> Result<()> {
     let (key1, th1) = cpace::finish_ex(&r.cpace, ya, peer_ad)?;
     let eff = stage2_prk(&key1, &th1, &r.prs);
-    let (pending, msg2) = oquake::server_respond(&*eff, msg1, &th1)?;
     r.key1 = Some(key1);
     r.th1 = Some(th1);
+    r.eff_prk = Some(eff);
+    Ok(())
+}
+
+/// Responder step on OQUAKE `msg1` (after [`responder_recv_ya`]): run the OQUAKE server,
+/// returning `msg2` to send.
+pub fn responder_recv_msg1(r: &mut Responder, msg1: &[u8]) -> Result<Vec<u8>> {
+    let th1 = r.th1.as_ref().expect("responder_recv_ya first");
+    let eff = r.eff_prk.as_ref().expect("responder_recv_ya first");
+    let (pending, msg2) = oquake::server_respond(&**eff, msg1, th1)?;
     r.oq_pending = Some(pending);
     r.msg1 = msg1.to_vec();
     r.msg2 = msg2.clone();
@@ -200,7 +206,8 @@ mod tests {
         let (mut i, ya) = initiator_start(profile, prs_i, ci, sid, b"I");
         let (mut r, yb) = responder_start(profile, prs_r, ci, sid, b"R");
         let msg1 = initiator_recv_yb(&mut i, &yb, b"R")?;
-        let msg2 = responder_recv_ya_msg1(&mut r, &ya, b"I", &msg1)?;
+        responder_recv_ya(&mut r, &ya, b"I")?;
+        let msg2 = responder_recv_msg1(&mut r, &msg1)?;
         let (ki, msg3) = initiator_recv_msg2(&i, &msg2)?;
         let kr = responder_recv_msg3(&r, &msg3)?;
         Ok((ki, kr))

@@ -98,7 +98,10 @@ impl PasswordMode {
     /// instead of silently weakening to a password-unbound handshake. `Argon2Fold` and the
     /// original `OquakePlus` are the currently-wired options.
     pub fn runtime_supported(self) -> bool {
-        matches!(self, PasswordMode::Argon2Fold | PasswordMode::OquakePlus)
+        matches!(
+            self,
+            PasswordMode::Argon2Fold | PasswordMode::OquakePlus | PasswordMode::CpaceOquake
+        )
     }
 
     /// Short stable label for errors/UX (never a certification claim).
@@ -789,9 +792,13 @@ mod tests {
         }
         assert!(OquakePlusStd.is_augmented() && CpaceOquakePlus.is_augmented());
         assert!(!Oquake.is_augmented() && !CpaceOquake.is_augmented() && !OquakePlus.is_augmented());
-        // Only the two wired modes report runtime support (the rest are plan 0009 pending).
-        assert!(Argon2Fold.runtime_supported() && OquakePlus.runtime_supported());
-        for m in [Oquake, OquakePlusStd, CpaceOquake, CpaceOquakePlus] {
+        // Wired modes report runtime support; the rest are plan 0009 pending (fail-closed).
+        assert!(
+            Argon2Fold.runtime_supported()
+                && OquakePlus.runtime_supported()
+                && CpaceOquake.runtime_supported()
+        );
+        for m in [Oquake, OquakePlusStd, CpaceOquakePlus] {
             assert!(!m.runtime_supported(), "{} must be unwired until implemented", m.label());
         }
         // derive_root (same descriptor / same invite token throughout — `sample()` picks a
