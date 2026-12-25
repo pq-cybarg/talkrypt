@@ -46,6 +46,10 @@ pub mod cpace;
 /// PAKE (plan 0009 §7). CPace is the classical half; OQUAKE (ML-KEM) carries PQ security.
 #[cfg(feature = "pq-pake")]
 pub mod cpace_oquake;
+/// Experimental (feature `pq-pake`): Tempo-OQUAKE — the draft §6 balanced PQ-PAKE on
+/// off-the-shelf ML-KEM (public seed in clear, split t-part password-masked). Plan 0010.
+#[cfg(feature = "pq-pake")]
+pub mod oquake_tempo;
 pub mod mls;
 pub mod noise;
 pub mod ratchet;
