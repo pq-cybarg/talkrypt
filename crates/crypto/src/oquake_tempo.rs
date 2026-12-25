@@ -11,11 +11,19 @@
 //! `s = r XOR s_pad`, with pads from HKDF keyed by the password-derived `effective_PRS`.
 //! Key schedule + mutual confirmation per §6 (HKDF-SHA-256, SHA3-256 domain-sep tags).
 //!
-//! STATUS: this is the draft CONSTRUCTION, self-consistent and tested for agreement /
-//! fail-closed. **Byte-exact conformance to the draft's Appendix E vectors is a separate
-//! gate (plan 0010) and is NOT yet asserted** — until it passes, treat this as a talkrypt
-//! profile of the Tempo construction, not a wire-interop guarantee. Experimental, `pq-pake`,
-//! off by default. NOT certified / accredited / audited. PAKEs are outside CNSA 2.0 / FIPS.
+//! STATUS: the construction now matches the draft §6 pseudocode in STRUCTURE and
+//! PARAMETERS — verified line-by-line against draft-05: HKDF-SHA-256, the published
+//! `oquake-mlbuaskem1024` DST, `Nr = 64`, `Nkey = Nkc = 32`, `lv_encode` = 2-byte
+//! big-endian prefix, `T = XOR(ut, T_pad)` / `s = XOR(r, s_pad)`, and `prk_sk` keyed over
+//! the UNIFORM `pk = Combine(ut, rho)` (ut‖rho). Tested for agreement + fail-closed.
+//! **BYTE-exact conformance to the Appendix E vectors is still NOT asserted**: it requires
+//! driving the construction with the vector's fixed randomness — ML-KEM deterministic
+//! keygen (`keygen_seed`), the specific Kemeleon hiding terms (`kemeleon_m`), and
+//! deterministic encaps (`encaps_m`) — which needs randomness-injection seams in
+//! `kemeleon`/`ml-kem` that are the remaining plan-0010 step. Until that KAT passes, treat
+//! this as a talkrypt profile of Tempo, not a wire-interop guarantee, and it is NOT wired
+//! into the `Oquake` PasswordMode (stays fail-closed). Experimental, `pq-pake`, off by
+//! default. NOT certified / accredited / audited. PAKEs are outside CNSA 2.0 / FIPS scope.
 
 use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate};
@@ -39,7 +47,7 @@ fn ss32(ss: &[u8]) -> Zeroizing<[u8; 32]> {
 /// Split point: `ut` is the first `UT_LEN` bytes of the Kemeleon encoding (the
 /// secret-dependent `t`-vector), `rho` the final 32 (the public seed).
 pub const UT_LEN: usize = EK_ENC_LEN - 32; // 1564
-const NR: usize = 32; // |r|
+const NR: usize = 64; // |r| (draft §9: Nr = 64)
 const NKEY: usize = 32; // |key|
 const NKC: usize = 32; // |confirmation tag h|
 const CT_LEN: usize = 1568; // ML-KEM-1024 ciphertext
@@ -70,6 +78,12 @@ fn expand(prk: &[u8], info: &[u8], out: &mut [u8]) {
         .expect("hkdf expand len");
 }
 
+/// `lv_encode`: a 2-byte big-endian length prefix then the data (draft §5).
+fn lv(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
 /// `DST ‖ parts…` concatenation helper.
 fn dcat(parts: &[&[u8]]) -> Vec<u8> {
     let mut v = Vec::new();
@@ -86,10 +100,11 @@ fn dcat(parts: &[&[u8]]) -> Vec<u8> {
 /// balanced-mode callers here the fields are fixed-length, so plain concat agrees. The
 /// byte-exact App-E gate, plan 0010, will pin the exact lv form.)
 fn effective_prs(prs: &[u8], public_context: &[u8], secret_context: &[u8]) -> Zeroizing<[u8; 32]> {
+    // ikm = lv_encode(PRS) || lv_encode(public_context) || lv_encode(secret_context).
     let mut ikm = Vec::new();
-    ikm.extend_from_slice(prs);
-    ikm.extend_from_slice(public_context);
-    ikm.extend_from_slice(secret_context);
+    lv(&mut ikm, prs);
+    lv(&mut ikm, public_context);
+    lv(&mut ikm, secret_context);
     let prk = extract(&dcat(&[b"OQUAKE-context"]), &ikm);
     let mut out = Zeroizing::new([0u8; 32]);
     expand(&*prk, &dcat(&[b"effective_PRS"]), &mut *out);
@@ -210,8 +225,9 @@ pub fn respond_ctx(
     let ct_bytes = ct.as_slice().to_vec();
     let k = ss32(k.as_slice());
 
-    let pk_std: &[u8] = std.as_slice();
-    let prk = prk_sk(&eprs, s, t, rho, pk_std, &ct_bytes, &k[..]);
+    // prk_sk binds the UNIFORM pk = Combine(ut, rho) = ut ‖ rho (1596 B), NOT the decoded
+    // standard key (draft §6.2).
+    let prk = prk_sk(&eprs, s, t, rho, &pk_enc, &ct_bytes, &k[..]);
     let mut h = [0u8; NKC];
     expand(&*prk, &dcat(&[b"confirm"]), &mut h);
     let mut key = Zeroizing::new([0u8; NKEY]);
@@ -252,9 +268,8 @@ pub fn finish(state: &TempoClient, msg2: &[u8]) -> Result<Zeroizing<[u8; NKEY]>>
     let ut: Vec<u8> = state.t.iter().zip(tp.iter()).map(|(a, b)| a ^ b).collect();
     pk_enc.extend_from_slice(&ut);
     pk_enc.extend_from_slice(&state.rho);
-    let std = decode_ek(&pk_enc)?;
 
-    let prk = prk_sk(&state.eprs, &state.s, &state.t, &state.rho, std.as_slice(), ct_bytes, &k[..]);
+    let prk = prk_sk(&state.eprs, &state.s, &state.t, &state.rho, &pk_enc, ct_bytes, &k[..]);
     let mut h_expected = [0u8; NKC];
     expand(&*prk, &dcat(&[b"confirm"]), &mut h_expected);
     use subtle::ConstantTimeEq as _;
@@ -294,7 +309,7 @@ mod tests {
     #[test]
     fn msg_lengths() {
         assert_eq!(UT_LEN, 1564);
-        assert_eq!(MSG1_LEN, 32 + 1564 + 32);
+        assert_eq!(MSG1_LEN, 64 + 1564 + 32); // Nr(64) ‖ T(1564) ‖ rho(32)
         assert_eq!(MSG2_LEN, 1568 + 32);
         // DST is the published SHA3-256 of the config id.
         assert_eq!(DST[0], 0x35);
