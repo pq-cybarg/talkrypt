@@ -132,25 +132,67 @@ fn sample_m(max_inclusive: &Big) -> Big {
     draw.rem(&nz)
 }
 
-/// `VectorEncode`: 256 coefficients → 391 uniform little-endian bytes.
+/// `VectorEncode`: 256 coefficients → 391 uniform little-endian bytes. Samples the secret
+/// hiding term `m` from the health-gated RNG.
 fn vector_encode(coeffs: &[u16; N]) -> [u8; POLY_ENC_LEN] {
-    // Horner from the most significant coefficient: r = (((a[n-1])*q + a[n-2])*q + ...) + a[0].
+    let (base, max_m) = vector_encode_base(coeffs);
+    vector_encode_finish(base, &sample_m(&max_m))
+}
+
+/// The deterministic part of `VectorEncode`: Horner-fold the coefficients into the base
+/// integer `r` and return `(r, max_m)` where `max_m = floor((2^(b+t) - r) / q^n)` bounds the
+/// hiding term.
+fn vector_encode_base(coeffs: &[u16; N]) -> (Big, Big) {
     let q = big_from_u32(Q);
     let mut r = Big::ZERO;
     for &c in coeffs.iter().rev() {
         r = r.wrapping_mul(&q).wrapping_add(&big_from_u32(c as u32));
     }
-    // m <- uniform [0, floor((2^(b+t) - r) / q^n)]; r += m * q^n.
     let qn = q_pow_n();
-    let span = target().wrapping_sub(&r); // 2^(b+t) - r  (r < 2^(b+t), so no underflow)
+    let span = target().wrapping_sub(&r); // 2^(b+t) - r  (r < 2^(b+t), no underflow)
     let max_m = span.div_rem(&NonZero::new(qn).expect("q^n != 0")).0;
-    let m = sample_m(&max_m);
-    r = r.wrapping_add(&m.wrapping_mul(&qn));
+    (r, max_m)
+}
 
+/// Add the hiding term and serialize: `r += m * q^n`, little-endian to `POLY_ENC_LEN`.
+fn vector_encode_finish(mut r: Big, m: &Big) -> [u8; POLY_ENC_LEN] {
+    r = r.wrapping_add(&m.wrapping_mul(&q_pow_n()));
     let le = r.to_le_bytes();
     let mut out = [0u8; POLY_ENC_LEN];
     out.copy_from_slice(&le[..POLY_ENC_LEN]);
     out
+}
+
+/// Test-only (KAT): encode with the EXACT hiding terms `ms[i]` per polynomial, so a
+/// draft Appendix-E `kemeleon_m` vector can be reproduced byte-for-byte. `ms` are decimal
+/// strings (as the draft prints them). Not for production — production samples `m`.
+#[cfg(test)]
+pub(crate) fn encode_ek_with_ms(ek_std: &[u8], ms: &[&str; K]) -> Result<[u8; EK_ENC_LEN]> {
+    if ek_std.len() != EK_STD_LEN {
+        return Err(CryptoError::Malformed("kemeleon: bad ek length"));
+    }
+    let mut out = [0u8; EK_ENC_LEN];
+    for i in 0..K {
+        let poly = &ek_std[i * POLY_STD_LEN..(i + 1) * POLY_STD_LEN];
+        let coeffs = unpack_poly(poly)?;
+        let (base, _max_m) = vector_encode_base(&coeffs);
+        let enc = vector_encode_finish(base, &big_from_decimal(ms[i]));
+        out[i * POLY_ENC_LEN..(i + 1) * POLY_ENC_LEN].copy_from_slice(&enc);
+    }
+    out[K * POLY_ENC_LEN..].copy_from_slice(&ek_std[K * POLY_STD_LEN..]);
+    Ok(out)
+}
+
+/// Parse a decimal string into a `Big` (test helper for the `kemeleon_m` vectors).
+#[cfg(test)]
+fn big_from_decimal(s: &str) -> Big {
+    let ten = big_from_u32(10);
+    let mut acc = Big::ZERO;
+    for ch in s.bytes() {
+        debug_assert!(ch.is_ascii_digit());
+        acc = acc.wrapping_mul(&ten).wrapping_add(&big_from_u32((ch - b'0') as u32));
+    }
+    acc
 }
 
 /// `VectorDecode`: 391 bytes → 256 coefficients in [0, q).

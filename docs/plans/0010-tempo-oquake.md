@@ -1,6 +1,8 @@
 # Plan 0010 — draft-conformant Tempo-OQUAKE (plan 0009 increment D)
 
-Status: **planning / design locked, implementation pending.** Experimental track, feature
+Status: **construction DONE and draft-conformant** — `oquake_tempo` is byte-exact against
+the draft Appendix E.2 balanced-OQUAKE vector (`draft_e2_kat`). Remaining: wire the
+`Oquake` PasswordMode (D-wire) and rewire CpaceOquake's PQ half. Experimental, feature
 `pq-pake`, off by default. Tracked as task #157. NOT certified / accredited / audited.
 
 ## Honest framing (the "hand-rolling" question)
