@@ -139,6 +139,34 @@ default for a given deployment is an operator setting, not a protocol constant.
   O2H step. Surface the mode choice in the descriptor builder / desktop + TUI settings
   with honest per-mode trade-off text (no certification claims).
 
+## Increment E — aPAKE host-verifier (OquakePlusStd), design (draft §8.1/§8.2)
+
+The augmented ("+") modes apply the §8.1 PAKE→aPAKE transform: the **host stores a
+verifier**, not the password. This breaks talkrypt's symmetric descriptor and is the
+"host-stores-verifier optionality" from the locked decision.
+
+- **Registration (offline, host-side).** `GenVerifierMaterial(PRS, salt, U, S)`:
+  `ksf_input = KDF.Extract(DST||"KSF", lv(PRS)||lv(U)||lv(S))`;
+  `material = KSF.Stretch(ksf_input, salt, Nv + KEM.Nseed)` (KSF = argon2id);
+  `v = material[..Nv]`, `seed = material[Nv..]`. `DeriveKEMSeed(seed, kem_blind)` →
+  deterministic ML-KEM keypair. **Verifier = (v, pk, kem_blind, salt)** — the host stores
+  this (runtime-only, host-side); it is NOT the password and NOT in the joiner's invite.
+- **Session.** Both run the symmetric PAKE (OQUAKE for OquakePlusStd; CPaceOQUAKE for
+  CpaceOquakePlus) keyed by **v** (not PRS) → SK, th. Then §8.1.2 password confirmation:
+  the server uses SK, th, pk, kem_blind to challenge the client to prove knowledge of
+  `seed` (client re-derives seed from its password + salt). Fail-closed on mismatch.
+- **talkrypt mapping.** Host = server (stores the verifier); joiner = client (has the
+  password + salt). The joiner's invite carries `salt` (+ U/S ids); the host keeps the
+  verifier. Stage 1 reuses the merged Tempo-OQUAKE / CpaceOquake keyed by `v`.
+- **Gate.** draft Appendix E.3 (OQUAKE+) / E.4 (CPaceOQUAKE+) KATs; self-consistency;
+  fail-closed. A new attacker-reachable decoder (the confirmation challenge) ⇒ fuzz target.
+
+**Open architectural fork for E (needs a decision before building): where/how the host
+verifier is provisioned and stored**, given talkrypt's symmetric descriptor + zero-keys-in-
+repo invariants. The verifier is password-derived (not a long-term key) but host-held and
+sensitive; options include a runtime-only host-side `HostVerifier` struct built at chat
+creation vs. a sealed at-rest store. This changes the descriptor/engine surface materially.
+
 ## Non-goals / guardrails
 
 - Stays **experimental and off by default**; the stable Argon2-fold password mode and the
