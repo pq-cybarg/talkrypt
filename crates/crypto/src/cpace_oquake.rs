@@ -60,7 +60,6 @@ fn final_key(key2: &[u8; 32], th2v: &[u8; 32], key1: &[u8; 32]) -> Zeroizing<[u8
 /// Initiator (client) state machine.
 pub struct Initiator {
     prs: Vec<u8>,
-    ad: Vec<u8>,
     cpace: CpaceState,
     // set after stage 1:
     key1: Option<Zeroizing<[u8; 32]>>,
@@ -72,7 +71,6 @@ pub struct Initiator {
 /// Responder (server/host) state machine.
 pub struct Responder {
     prs: Vec<u8>,
-    ad: Vec<u8>,
     cpace: CpaceState,
     key1: Option<Zeroizing<[u8; 32]>>,
     th1: Option<[u8; 32]>,
@@ -95,7 +93,6 @@ pub fn initiator_start(
     (
         Initiator {
             prs: prs.to_vec(),
-            ad: ad.to_vec(),
             cpace: st,
             key1: None,
             th1: None,
@@ -119,7 +116,6 @@ pub fn responder_start(
     (
         Responder {
             prs: prs.to_vec(),
-            ad: ad.to_vec(),
             cpace: st,
             key1: None,
             th1: None,

@@ -11,19 +11,17 @@
 //! `s = r XOR s_pad`, with pads from HKDF keyed by the password-derived `effective_PRS`.
 //! Key schedule + mutual confirmation per §6 (HKDF-SHA-256, SHA3-256 domain-sep tags).
 //!
-//! STATUS: the construction now matches the draft §6 pseudocode in STRUCTURE and
-//! PARAMETERS — verified line-by-line against draft-05: HKDF-SHA-256, the published
-//! `oquake-mlbuaskem1024` DST, `Nr = 64`, `Nkey = Nkc = 32`, `lv_encode` = 2-byte
-//! big-endian prefix, `T = XOR(ut, T_pad)` / `s = XOR(r, s_pad)`, and `prk_sk` keyed over
-//! the UNIFORM `pk = Combine(ut, rho)` (ut‖rho). Tested for agreement + fail-closed.
-//! **BYTE-exact conformance to the Appendix E vectors is still NOT asserted**: it requires
-//! driving the construction with the vector's fixed randomness — ML-KEM deterministic
-//! keygen (`keygen_seed`), the specific Kemeleon hiding terms (`kemeleon_m`), and
-//! deterministic encaps (`encaps_m`) — which needs randomness-injection seams in
-//! `kemeleon`/`ml-kem` that are the remaining plan-0010 step. Until that KAT passes, treat
-//! this as a talkrypt profile of Tempo, not a wire-interop guarantee, and it is NOT wired
-//! into the `Oquake` PasswordMode (stays fail-closed). Experimental, `pq-pake`, off by
-//! default. NOT certified / accredited / audited. PAKEs are outside CNSA 2.0 / FIPS scope.
+//! STATUS: **draft-conformant.** The construction matches draft-vos-cfrg-pqpake-05 §6 and
+//! is BYTE-EXACT against the Appendix E.2 balanced-OQUAKE vector (`draft_e2_kat`): driving
+//! it with the vector's fixed randomness (ML-KEM deterministic keygen from `keygen_seed`,
+//! the Kemeleon hiding terms `kemeleon_m`, the nonce `oquake_r`, deterministic encaps
+//! `encaps_m`) reproduces the published session `key`. Parameters: HKDF-SHA-256, the
+//! published `oquake-mlbuaskem1024` DST, `Nr = 64`, `Nkey = Nkc = 32`, `lv_encode` =
+//! 2-byte big-endian, `T = XOR(ut, T_pad)` / `s = XOR(r, s_pad)`, `prk_sk` over the UNIFORM
+//! `pk = Combine(ut, rho)`. Also tested for agreement + fail-closed. Experimental,
+//! `pq-pake`, off by default; still NOT independently audited/formally verified at the Rust
+//! level. PAKEs are outside CNSA 2.0 / FIPS scope (only the component primitives are
+//! standardized). Wiring into the `Oquake` PasswordMode is the next step (plan 0009 D-wire).
 
 use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate};
@@ -153,13 +151,23 @@ pub fn init_ctx(prs: &[u8], public_context: &[u8], secret_context: &[u8]) -> Res
     let eprs = effective_prs(prs, public_context, secret_context);
     let (dk, ek) = MlKem1024::generate(&mut crate::rng::SecureRng::new());
     let enc = encode_ek(ek.as_bytes().as_slice())?; // 1596 = ut(1564) ‖ rho(32)
-    let (ut, rho) = enc.split_at(UT_LEN);
-
     let mut r = Zeroizing::new([0u8; NR]);
     crate::fill_secure(&mut *r);
+    Ok(init_core(eprs, dk, enc, &*r))
+}
 
+/// Shared masking core of Init: given the effective PRS, the decapsulation key, the UNIFORM
+/// encoding `enc` (ut‖rho), and the nonce `r`, build the client state and `msg1`. The public
+/// [`init_ctx`] supplies random (keypair, r); the KAT supplies the vector's fixed values.
+fn init_core(
+    eprs: Zeroizing<[u8; 32]>,
+    dk: KemDk,
+    enc: [u8; EK_ENC_LEN],
+    r: &[u8],
+) -> (TempoClient, Vec<u8>) {
+    let (ut, rho) = enc.split_at(UT_LEN);
     let mut tp = Zeroizing::new(vec![0u8; UT_LEN]);
-    t_pad(&eprs, rho, &*r, &mut tp);
+    t_pad(&eprs, rho, r, &mut tp);
     let t: Vec<u8> = ut.iter().zip(tp.iter()).map(|(a, b)| a ^ b).collect();
 
     let mut sp = Zeroizing::new([0u8; NR]);
@@ -170,10 +178,7 @@ pub fn init_ctx(prs: &[u8], public_context: &[u8], secret_context: &[u8]) -> Res
     msg1.extend_from_slice(&s);
     msg1.extend_from_slice(&t);
     msg1.extend_from_slice(rho);
-    Ok((
-        TempoClient { dk, eprs, s, t, rho: rho.to_vec() },
-        msg1,
-    ))
+    (TempoClient { dk, eprs, s, t, rho: rho.to_vec() }, msg1)
 }
 
 /// Server state between [`respond`] and the client's [`finish`] (held only to expose the
@@ -194,6 +199,18 @@ pub fn respond_ctx(
     public_context: &[u8],
     secret_context: &[u8],
     msg1: &[u8],
+) -> Result<(TempoServer, Vec<u8>)> {
+    respond_impl(prs, public_context, secret_context, msg1, None)
+}
+
+/// Core of Respond; `encaps_m = Some` drives a DETERMINISTIC ML-KEM encapsulation (KAT),
+/// `None` samples fresh randomness (production).
+fn respond_impl(
+    prs: &[u8],
+    public_context: &[u8],
+    secret_context: &[u8],
+    msg1: &[u8],
+    encaps_m: Option<&[u8; 32]>,
 ) -> Result<(TempoServer, Vec<u8>)> {
     if msg1.len() != MSG1_LEN {
         return Err(CryptoError::Malformed("tempo-oquake: bad msg1 length"));
@@ -219,9 +236,16 @@ pub fn respond_ctx(
     let encoded = Encoded::<KemEk>::try_from(std.as_slice())
         .map_err(|_| CryptoError::Malformed("tempo-oquake: recovered ek length"))?;
     let ek = KemEk::from_bytes(&encoded);
-    let (ct, k) = ek
-        .encapsulate(&mut crate::rng::SecureRng::new())
-        .map_err(|_| CryptoError::Malformed("tempo-oquake: encapsulation failed"))?;
+    let (ct, k) = match encaps_m {
+        Some(m) => {
+            use ml_kem::EncapsulateDeterministic;
+            ek.encapsulate_deterministic(&(*m).into())
+                .map_err(|_| CryptoError::Malformed("tempo-oquake: det encapsulation failed"))?
+        }
+        None => ek
+            .encapsulate(&mut crate::rng::SecureRng::new())
+            .map_err(|_| CryptoError::Malformed("tempo-oquake: encapsulation failed"))?,
+    };
     let ct_bytes = ct.as_slice().to_vec();
     let k = ss32(k.as_slice());
 
@@ -304,6 +328,48 @@ mod tests {
         // Different effective_PRS ⇒ server unmasks a different ut ⇒ encapsulates to a wrong
         // key ⇒ the client's confirmation check fails closed.
         assert!(finish(&client, &msg2).is_err(), "wrong password must fail closed");
+    }
+
+    /// Byte-exact KAT against draft-vos-cfrg-pqpake-05 Appendix E.2 (balanced OQUAKE,
+    /// oquake-mlbuaskem1024): driving the construction with the vector's fixed randomness
+    /// (deterministic ML-KEM keygen from `keygen_seed`, the Kemeleon hiding terms
+    /// `kemeleon_m`, the nonce `oquake_r`, and deterministic encaps `encaps_m`) must
+    /// reproduce the published session `key`. This is the draft-conformance gate.
+    #[test]
+    fn draft_e2_kat() {
+        use crate::kemeleon::encode_ek_with_ms;
+        fn hx(s: &str) -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        }
+        let prs = hx("70617373776f7264"); // "password"
+        let public_context = hx("0010491ebc580e99bdb207149851a41ade6e0006636c69656e74000673657276657200056578747261");
+        let keygen_seed = hx("1b72ffacae1cea34e0b1b39c5ba3a48e510e96ae870d2852c48923451364b514d09ef8c406ab29630af1cfae37d33f930309f92795f2b81d523067b309023664");
+        let oquake_r = hx("24076dc36a2800779ad25b37b3160f036c85b2e78b174203c4dc1ec592eb982f6390f50f537e8f220a25bbd5cdd320e5b295c8e46fa92b1f86ba33f2ac1af3d3");
+        let encaps_m = hx("0063df53afc95a34dc243ef15048268578ca06f51990c1491bcae15140bc7a02");
+        let ms: [&str; 4] = [
+            "8058404972743800913033774606104527928166",
+            "1110385295860749891559900999499439305027",
+            "1286656160270843980114744582003922295292",
+            "7874892916391994581161732664824306710224",
+        ];
+        let key_expected = hx("b71c613671b6f7d26547d0a904a319450475e7e105219fdca0efc6f1fa6c6ec6");
+
+        // Client Init with the vector's fixed keypair + hiding terms + nonce.
+        let d = ml_kem::B32::try_from(&keygen_seed[..32]).unwrap();
+        let z = ml_kem::B32::try_from(&keygen_seed[32..]).unwrap();
+        let (dk, ek) = MlKem1024::generate_deterministic(&d, &z);
+        let enc = encode_ek_with_ms(ek.as_bytes().as_slice(), &ms).unwrap();
+        let eprs = effective_prs(&prs, &public_context, b"");
+        let (client, msg1) = init_core(eprs, dk, enc, &oquake_r);
+
+        // Server Respond with the vector's deterministic encaps randomness.
+        let encaps_m_arr: [u8; 32] = encaps_m.try_into().unwrap();
+        let (server, msg2) = respond_impl(&prs, &public_context, b"", &msg1, Some(&encaps_m_arr)).unwrap();
+        assert_eq!(&server.key[..], &key_expected[..], "E.2 server key mismatch");
+
+        // Client Finish agrees and matches the published key.
+        let ck = finish(&client, &msg2).unwrap();
+        assert_eq!(&ck[..], &key_expected[..], "E.2 client key mismatch");
     }
 
     #[test]
