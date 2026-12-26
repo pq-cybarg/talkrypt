@@ -3851,6 +3851,7 @@ async fn run_cpace_oquake_prephase(
     use talkrypt_crypto::cpace_oquake as co;
     let ci = b"talkrypt-cpaceoquake-v1";
     let auth = |_| crate::error::CoreError::PeerAuthFailed;
+    // Tempo-OQUAKE stage 2 is a 2-message PAKE, so the flow is Ya → Yb → msg1 → msg2.
     if initiator {
         let (mut st, ya) = co::initiator_start(Profile::Talkrypt, prs, ci, sid, b"I");
         stream.send_frame(&ya).await?;
@@ -3858,8 +3859,7 @@ async fn run_cpace_oquake_prephase(
         let msg1 = co::initiator_recv_yb(&mut st, &yb, b"R").map_err(auth)?;
         stream.send_frame(&msg1).await?;
         let msg2 = stream.recv_frame().await?;
-        let (k, msg3) = co::initiator_recv_msg2(&st, &msg2).map_err(auth)?;
-        stream.send_frame(&msg3).await?;
+        let k = co::initiator_recv_msg2(&st, &msg2).map_err(auth)?;
         Ok(*k)
     } else {
         let (mut st, yb) = co::responder_start(Profile::Talkrypt, prs, ci, sid, b"R");
@@ -3869,9 +3869,8 @@ async fn run_cpace_oquake_prephase(
         let msg1 = stream.recv_frame().await?;
         let msg2 = co::responder_recv_msg1(&mut st, &msg1).map_err(auth)?;
         stream.send_frame(&msg2).await?;
-        let msg3 = stream.recv_frame().await?;
-        let k = co::responder_recv_msg3(&st, &msg3).map_err(auth)?;
-        Ok(*k)
+        let k = co::responder_key(&st).ok_or(crate::error::CoreError::PeerAuthFailed)?;
+        Ok(**k)
     }
 }
 
