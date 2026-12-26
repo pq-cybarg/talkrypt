@@ -100,7 +100,10 @@ impl PasswordMode {
     pub fn runtime_supported(self) -> bool {
         matches!(
             self,
-            PasswordMode::Argon2Fold | PasswordMode::OquakePlus | PasswordMode::CpaceOquake
+            PasswordMode::Argon2Fold
+                | PasswordMode::OquakePlus
+                | PasswordMode::Oquake
+                | PasswordMode::CpaceOquake
         )
     }
 
@@ -796,9 +799,10 @@ mod tests {
         assert!(
             Argon2Fold.runtime_supported()
                 && OquakePlus.runtime_supported()
+                && Oquake.runtime_supported()
                 && CpaceOquake.runtime_supported()
         );
-        for m in [Oquake, OquakePlusStd, CpaceOquakePlus] {
+        for m in [OquakePlusStd, CpaceOquakePlus] {
             assert!(!m.runtime_supported(), "{} must be unwired until implemented", m.label());
         }
         // derive_root (same descriptor / same invite token throughout — `sample()` picks a

@@ -3875,6 +3875,40 @@ async fn run_cpace_oquake_prephase(
     }
 }
 
+/// Plan 0009 D-wire: mix the (balanced) Tempo-OQUAKE session key into `root0`.
+#[cfg(feature = "pq-pake")]
+fn mix_oquake_root(root0: &[u8; 32], k: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    talkrypt_crypto::kdf::mac_kdf(root0, k, b"talkrypt-oquake-tempo-root-mix-v1", &mut out);
+    out
+}
+
+/// Plan 0009 D-wire: drive the draft §6 Tempo-OQUAKE balanced PAKE over the stream as a
+/// pre-phase (msg1 initiator→responder, msg2 responder→initiator), returning the 32-byte
+/// session key. A wrong password fails closed (the client's confirmation check rejects).
+#[cfg(feature = "pq-pake")]
+async fn run_oquake_prephase(
+    stream: &mut dyn talkrypt_transport::Stream,
+    initiator: bool,
+    prs: &[u8],
+    public_context: &[u8],
+) -> Result<[u8; 32]> {
+    use talkrypt_crypto::oquake_tempo as oq;
+    let auth = |_| crate::error::CoreError::PeerAuthFailed;
+    if initiator {
+        let (client, msg1) = oq::init(prs, public_context).map_err(auth)?;
+        stream.send_frame(&msg1).await?;
+        let msg2 = stream.recv_frame().await?;
+        let key = oq::finish(&client, &msg2).map_err(auth)?;
+        Ok(*key)
+    } else {
+        let msg1 = stream.recv_frame().await?;
+        let (server, msg2) = oq::respond(prs, public_context, &msg1).map_err(auth)?;
+        stream.send_frame(&msg2).await?;
+        Ok(*server.key)
+    }
+}
+
 /// Run the identity handshake for `inner`'s password mode: for `CpaceOquake`, run the
 /// combiner pre-phase and mix its key into the root; for `OquakePlus`, pass the in-flight
 /// PAKE prk; otherwise a plain handshake. One place so connect() and the accept loop agree.
@@ -3891,6 +3925,17 @@ async fn mode_handshake(
             if let Some(prs) = inner.descriptor.oquake_prk() {
                 let k = run_cpace_oquake_prephase(stream, initiator, &*prs, &inner.root0).await?;
                 let root_eff = mix_cpaceoquake_root(&inner.root0, &k);
+                return if initiator {
+                    handshake::initiate(stream, &inner.identity, inner.suite.as_ref(), root_eff, None).await
+                } else {
+                    handshake::respond(stream, &inner.identity, inner.suite.as_ref(), root_eff, None).await
+                };
+            }
+        }
+        if mode == PasswordMode::Oquake {
+            if let Some(prs) = inner.descriptor.oquake_prk() {
+                let k = run_oquake_prephase(stream, initiator, &*prs, &inner.root0).await?;
+                let root_eff = mix_oquake_root(&inner.root0, &k);
                 return if initiator {
                     handshake::initiate(stream, &inner.identity, inner.suite.as_ref(), root_eff, None).await
                 } else {
@@ -6146,7 +6191,7 @@ mod tests {
             "#p9",
         )
         .with_password(Some(ChannelPassword::new("pw")))
-        .with_password_mode(PasswordMode::Oquake);
+        .with_password_mode(PasswordMode::OquakePlusStd); // still unwired (aPAKE host-verifier)
         let (core, _rx) = core_on(&fabric, "host", &desc);
         match core.host().await {
             Err(CoreError::UnsupportedPasswordMode(_)) => {}
@@ -6195,6 +6240,42 @@ mod tests {
         assert!(
             bad.connect("host").await.is_err(),
             "a wrong CpaceOquake password must fail the handshake closed"
+        );
+    }
+
+    /// Plan 0009 D-wire: the draft-conformant balanced Tempo-OQUAKE mode works end-to-end
+    /// via the pre-phase (msg1/msg2) + identity handshake; a wrong password fails closed.
+    #[cfg(feature = "pq-pake")]
+    #[tokio::test]
+    async fn oquake_password_handshake_end_to_end() {
+        use crate::descriptor::{ChannelPassword, PasswordMode};
+        let fabric = LoopbackFabric::new();
+        let desc = ChatDescriptor::new(
+            TopologyKind::P2P,
+            Persistence::Ephemeral,
+            DEFAULT_SUITE_ID,
+            vec![],
+            "#oq",
+        )
+        .with_password(Some(ChannelPassword::new("shared-oob-password")))
+        .with_password_mode(PasswordMode::Oquake);
+
+        let (host, mut host_rx) = core_on(&fabric, "host", &desc);
+        host.host().await.unwrap();
+
+        let (joiner, _jr) = core_on(&fabric, "joiner", &desc);
+        joiner.connect("host").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        joiner.send("hi over tempo-oquake").await.unwrap();
+        assert_eq!(next_message(&mut host_rx).await.0, "hi over tempo-oquake");
+
+        let wrong = desc
+            .clone()
+            .with_password(Some(ChannelPassword::new("not-the-password")));
+        let (bad, _br) = core_on(&fabric, "badjoiner", &wrong);
+        assert!(
+            bad.connect("host").await.is_err(),
+            "a wrong Oquake password must fail the handshake closed"
         );
     }
 
