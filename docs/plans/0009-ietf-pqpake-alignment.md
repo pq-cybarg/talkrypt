@@ -179,8 +179,15 @@ as an **optional layer** like the other custody backends. Built in three stages:
   entry (`init_ctx_dst`/`respond_ctx_dst`, since §9 says the outer DST applies throughout the
   inner OQUAKE) and a transcript-hash output (`finish_th`, `TempoServer::th`); the balanced
   E.2 KAT stays byte-exact. `scrypt`/`argon2` added under `pq-pake`.
-- **E2 — sealed at-rest `HostVerifier` store (next).** Persist `(salt, v, pk, kem_blind, U, S)`
-  per chat through the keyvault seal seam (like the other custody backends); off by default.
+- **E2 — sealed at-rest `HostVerifier` store (DONE).** `crates/core/src/oquake_verifier.rs`:
+  `HostVerifierRecord` (chat_fp, salt, U, S, profile, `Verifier`) sealed via the project
+  `core::seal` primitive (same passphrase/hardware factors + QROM/L5 baseline as the identity
+  seal) with `seal_record`/`open_record`, plus a file-backed `HostVerifierStore`
+  (put/get/remove, atomic temp+rename, chat names hashed on disk). The chat fingerprint is
+  sealed INTO the record and re-checked on load, so a sealed file copied to another chat's
+  path fails to open (seal has no external-AAD hook). Off by default (feature `pq-pake`).
+  Tests: seal/open round-trip, wrong-passphrase + tamper fail-closed, store put/get/remove,
+  cross-chat-move rejected.
 - **E3 — descriptor asymmetry + engine wiring.** `OquakePlusStd` becomes `runtime_supported`:
   host = server (loads the sealed verifier), joiner = client (invite carries `salt`+ids), the
   engine `mode_handshake` runs the 3-message OQUAKE+ pre-phase and mixes its key into root0;
