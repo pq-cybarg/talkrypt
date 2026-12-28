@@ -26,6 +26,11 @@ mod linkage_fv;
 pub mod linking;
 pub mod marking;
 pub mod nametrust;
+/// Experimental (feature `pq-pake`): the OQUAKE+ augmented-PAKE host-verifier store — an
+/// OPTIONAL sealed-at-rest layer holding the per-chat verifier the host keeps in place of a
+/// password (plan 0009 increment E2). Off by default.
+#[cfg(feature = "pq-pake")]
+pub mod oquake_verifier;
 pub mod outbox;
 pub mod presence;
 pub mod registry;
