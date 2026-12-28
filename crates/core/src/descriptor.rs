@@ -103,6 +103,7 @@ impl PasswordMode {
             PasswordMode::Argon2Fold
                 | PasswordMode::OquakePlus
                 | PasswordMode::Oquake
+                | PasswordMode::OquakePlusStd
                 | PasswordMode::CpaceOquake
         )
     }
@@ -370,6 +371,26 @@ impl ChatDescriptor {
         salt.extend_from_slice(&self.invite_token);
         salt.extend_from_slice(b"oquake-prk-v1");
         Some(zeroize::Zeroizing::new(argon2id_key(pw.0.as_bytes(), &salt)))
+    }
+
+    /// EXPERIMENTAL (feature `pq-pake`): the augmented OQUAKE+ (`OquakePlusStd`) registration
+    /// `salt`, derived deterministically from the invite token so both peers agree without the
+    /// salt being carried separately (draft §8.1.1.2 permits a client-retained/derived salt).
+    /// The KSF inside `oquake_plus::gen_verifier_material` consumes it; it is NOT secret.
+    #[cfg(feature = "pq-pake")]
+    pub(crate) fn oquakeplus_salt(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        talkrypt_crypto::kdf::mac_kdf(&self.invite_token, b"oquakeplus-salt", b"v1", &mut out);
+        out
+    }
+
+    /// EXPERIMENTAL (feature `pq-pake`): the raw channel password bytes (the PRS the augmented
+    /// OQUAKE+ KSF stretches). `None` if the channel has no password. Distinct from
+    /// [`Self::oquake_prk`], which pre-stretches with argon2id for the symmetric modes; the
+    /// augmented mode does its own KSF inside `gen_verifier_material`, so it needs the raw PRS.
+    #[cfg(feature = "pq-pake")]
+    pub(crate) fn raw_password(&self) -> Option<&[u8]> {
+        self.password.as_ref().map(|p| p.0.as_bytes())
     }
 
     /// The effective suite id: the stated one, or the protocol default
@@ -800,11 +821,14 @@ mod tests {
             Argon2Fold.runtime_supported()
                 && OquakePlus.runtime_supported()
                 && Oquake.runtime_supported()
+                && OquakePlusStd.runtime_supported()
                 && CpaceOquake.runtime_supported()
         );
-        for m in [OquakePlusStd, CpaceOquakePlus] {
-            assert!(!m.runtime_supported(), "{} must be unwired until implemented", m.label());
-        }
+        assert!(
+            !CpaceOquakePlus.runtime_supported(),
+            "{} must be unwired until implemented",
+            CpaceOquakePlus.label()
+        );
         // derive_root (same descriptor / same invite token throughout — `sample()` picks a
         // fresh random token each call, so the baseline is derived from `d` itself):
         // Argon2Fold WITH a password FOLDS (differs from the no-password base); every PAKE

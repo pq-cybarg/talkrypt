@@ -1062,6 +1062,13 @@ struct Inner {
     transport: Arc<dyn Transport>,
     descriptor: ChatDescriptor,
     root0: [u8; 32],
+    /// OPTIONAL (feature `pq-pake`): a sealed-at-rest OQUAKE+ verifier this node (as host)
+    /// serves with, injected via [`Core::set_host_verifier`]. When set, the augmented
+    /// `OquakePlusStd` handshake runs the server side from this verifier WITHOUT the host
+    /// holding the password (the true aPAKE property); when unset, a host that holds the
+    /// password recomputes the verifier on the fly. Set once, before `host()`.
+    #[cfg(feature = "pq-pake")]
+    host_verifier: std::sync::OnceLock<crate::oquake_verifier::HostVerifierRecord>,
     peers: Mutex<Vec<Peer>>,
     events_tx: tokio::sync::mpsc::UnboundedSender<Event>,
     /// Active mesh message carries (each set by a `start_mesh_messaging` call). When
@@ -1482,6 +1489,8 @@ impl Core {
             transport,
             descriptor,
             root0,
+            #[cfg(feature = "pq-pake")]
+            host_verifier: std::sync::OnceLock::new(),
             peers: Mutex::new(Vec::new()),
             events_tx,
             mesh_tx: Mutex::new(Vec::new()),
@@ -2485,6 +2494,16 @@ impl Core {
     pub fn set_outbox_store(&self, store: Arc<dyn crate::outbox::OutboxStore>) {
         self.inner.outbox.set_store(store);
         self.inner.outbox.rehydrate(&self.inner.descriptor.channel, now_secs());
+    }
+
+    /// Plan 0009 increment E (feature `pq-pake`): inject the sealed-at-rest OQUAKE+ verifier
+    /// this node serves with as the host of an `OquakePlusStd` chat (e.g. loaded from a
+    /// [`crate::oquake_verifier::HostVerifierStore`]). When set, the augmented handshake runs
+    /// the server side from this verifier WITHOUT the host holding the password — the real
+    /// aPAKE property. Call once, before `host()`. A no-op if already set.
+    #[cfg(feature = "pq-pake")]
+    pub fn set_host_verifier(&self, record: crate::oquake_verifier::HostVerifierRecord) {
+        let _ = self.inner.host_verifier.set(record);
     }
 
     /// SUB-SPEC D at-rest (restart survival): the sealed history retained for THIS chat,
@@ -3908,6 +3927,73 @@ async fn run_oquake_prephase(
     }
 }
 
+/// Client/server identifiers (`U`/`S`) bound into the augmented OQUAKE+ verifier at
+/// registration. Fixed per protocol so both talkrypt peers derive the same verifier.
+#[cfg(feature = "pq-pake")]
+const OQP_U: &[u8] = b"talkrypt-oqp-client-v1";
+#[cfg(feature = "pq-pake")]
+const OQP_S: &[u8] = b"talkrypt-oqp-host-v1";
+
+/// Mix the OQUAKE+ (augmented) session key into the base root (domain-separated).
+#[cfg(feature = "pq-pake")]
+fn mix_oquakeplus_root(root0: &[u8; 32], k: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    talkrypt_crypto::kdf::mac_kdf(root0, k, b"talkrypt-oquakeplus-root-mix-v1", &mut out);
+    out
+}
+
+/// Plan 0009 increment E (E3-wire): drive the augmented OQUAKE+ aPAKE (draft §8.2) over the
+/// stream as a 3-message pre-phase and return the 32-byte session key.
+///   initiator (joiner = client): msg1 →, ← msg2, msg3 →
+///   responder (host = server):   ← msg1, msg2 →, ← msg3
+/// The joiner runs with the raw password + the invite-derived salt; the host serves with an
+/// injected sealed verifier when present (true aPAKE — no password held), else recomputes the
+/// verifier from the password it holds. A wrong password fails closed (confirmation rejects).
+#[cfg(feature = "pq-pake")]
+async fn run_oquakeplus_prephase(
+    inner: &Arc<Inner>,
+    stream: &mut dyn talkrypt_transport::Stream,
+    initiator: bool,
+    public_context: &[u8],
+) -> Result<[u8; 32]> {
+    use talkrypt_crypto::oquake_plus as oqp;
+    const PROFILE: oqp::KsfProfile = oqp::KsfProfile::Talkrypt;
+    let auth = |_| crate::error::CoreError::PeerAuthFailed;
+    let salt = inner.descriptor.oquakeplus_salt();
+
+    if initiator {
+        let prs = inner
+            .descriptor
+            .raw_password()
+            .ok_or(crate::error::CoreError::PeerAuthFailed)?;
+        let (client, msg1) =
+            oqp::init(PROFILE, prs, &salt, OQP_U, OQP_S, public_context, b"").map_err(auth)?;
+        stream.send_frame(&msg1).await?;
+        let msg2 = stream.recv_frame().await?;
+        let (ck, msg3, _th) = oqp::finish(&client, &msg2).map_err(auth)?;
+        stream.send_frame(&msg3).await?;
+        Ok(*ck)
+    } else {
+        // Host (server): prefer an injected sealed verifier (no password held); otherwise
+        // recompute it from the password this host holds.
+        let verifier = if let Some(rec) = inner.host_verifier.get() {
+            rec.verifier.clone()
+        } else {
+            let prs = inner
+                .descriptor
+                .raw_password()
+                .ok_or(crate::error::CoreError::PeerAuthFailed)?;
+            oqp::gen_verifier(PROFILE, prs, &salt, OQP_U, OQP_S).map_err(auth)?
+        };
+        let msg1 = stream.recv_frame().await?;
+        let (server, msg2) = oqp::respond(&verifier, public_context, b"", &msg1).map_err(auth)?;
+        stream.send_frame(&msg2).await?;
+        let msg3 = stream.recv_frame().await?;
+        let (sk, _th) = oqp::verify(&server, &msg3).map_err(auth)?;
+        Ok(*sk)
+    }
+}
+
 /// Run the identity handshake for `inner`'s password mode: for `CpaceOquake`, run the
 /// combiner pre-phase and mix its key into the root; for `OquakePlus`, pass the in-flight
 /// PAKE prk; otherwise a plain handshake. One place so connect() and the accept loop agree.
@@ -3941,6 +4027,25 @@ async fn mode_handshake(
                     handshake::respond(stream, &inner.identity, inner.suite.as_ref(), root_eff, None).await
                 };
             }
+        }
+        if mode == PasswordMode::OquakePlusStd {
+            // Augmented aPAKE: the joiner (client) needs the password; the host (server) needs
+            // either an injected sealed verifier OR the password to recompute it. If the
+            // required credential is absent this is a misconfiguration — FAIL CLOSED rather
+            // than fall through to a password-unbound root (the PAKE omits the root fold).
+            let host_has_verifier = inner.host_verifier.get().is_some();
+            let have_pw = inner.descriptor.raw_password().is_some();
+            let credentialed = if initiator { have_pw } else { have_pw || host_has_verifier };
+            if !credentialed {
+                return Err(crate::error::CoreError::PeerAuthFailed);
+            }
+            let k = run_oquakeplus_prephase(inner, stream, initiator, &inner.root0).await?;
+            let root_eff = mix_oquakeplus_root(&inner.root0, &k);
+            return if initiator {
+                handshake::initiate(stream, &inner.identity, inner.suite.as_ref(), root_eff, None).await
+            } else {
+                handshake::respond(stream, &inner.identity, inner.suite.as_ref(), root_eff, None).await
+            };
         }
         // OquakePlus uses the in-flight EKE PAKE prk; every other mode has none here.
         let pake = inner.descriptor.oquake_prk();
@@ -6175,8 +6280,8 @@ mod tests {
 
     /// The engine refuses a PAKE password mode it hasn't wired (or that needs a feature
     /// it lacks) BEFORE any dial/listen — fail-closed, never a password-unbound channel.
-    /// `Oquake` is not yet wired; both host() and connect() must reject it. Holds in the
-    /// default build (no `pq-pake`), where the guard refuses every PAKE mode.
+    /// `CpaceOquakePlus` is not yet wired; both host() and connect() must reject it. Holds in
+    /// the default build (no `pq-pake`), where the guard refuses every PAKE mode.
     #[tokio::test]
     async fn unwired_pake_mode_is_refused_fail_closed() {
         use crate::descriptor::{ChannelPassword, PasswordMode};
@@ -6190,7 +6295,7 @@ mod tests {
             "#p9",
         )
         .with_password(Some(ChannelPassword::new("pw")))
-        .with_password_mode(PasswordMode::OquakePlusStd); // still unwired (aPAKE host-verifier)
+        .with_password_mode(PasswordMode::CpaceOquakePlus); // still unwired (hybrid augmented)
         let (core, _rx) = core_on(&fabric, "host", &desc);
         match core.host().await {
             Err(CoreError::UnsupportedPasswordMode(_)) => {}
@@ -6200,6 +6305,96 @@ mod tests {
             Err(CoreError::UnsupportedPasswordMode(_)) => {}
             other => panic!("connect accepted an unwired PAKE mode: {other:?}"),
         }
+    }
+
+    /// Plan 0009 E3-wire: two engines sharing an `OquakePlusStd` (augmented aPAKE) password
+    /// channel complete the 3-message OQUAKE+ pre-phase + identity handshake end-to-end and
+    /// exchange a message; a joiner with the WRONG password fails closed (the password
+    /// confirmation rejects). Here BOTH sides hold the password (the host recomputes the
+    /// verifier on the fly). Requires the `pq-pake` feature.
+    #[cfg(feature = "pq-pake")]
+    #[tokio::test]
+    async fn oquakeplus_password_handshake_end_to_end() {
+        use crate::descriptor::{ChannelPassword, PasswordMode};
+        let fabric = LoopbackFabric::new();
+        let desc = ChatDescriptor::new(
+            TopologyKind::P2P,
+            Persistence::Ephemeral,
+            DEFAULT_SUITE_ID,
+            vec![],
+            "#oqp",
+        )
+        .with_password(Some(ChannelPassword::new("shared-oob-password")))
+        .with_password_mode(PasswordMode::OquakePlusStd);
+
+        let (host, mut host_rx) = core_on(&fabric, "host", &desc);
+        host.host().await.unwrap();
+
+        let (joiner, _jr) = core_on(&fabric, "joiner", &desc);
+        joiner.connect("host").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        joiner.send("hi-apake").await.unwrap();
+        assert_eq!(next_message(&mut host_rx).await.0, "hi-apake");
+
+        // Wrong password fails closed at password confirmation.
+        let wrong = desc.clone().with_password(Some(ChannelPassword::new("not-the-password")));
+        let (bad, _br) = core_on(&fabric, "joiner2", &wrong);
+        assert!(bad.connect("host").await.is_err(), "wrong password must fail closed");
+    }
+
+    /// Plan 0009 E (true aPAKE): the HOST holds NO password — only a sealed verifier injected
+    /// via [`Core::set_host_verifier`] (as a [`crate::oquake_verifier::HostVerifierStore`]
+    /// would load it). The joiner holds the password. They still complete `OquakePlusStd`,
+    /// demonstrating the host-stores-verifier property; a wrong-password joiner fails closed.
+    #[cfg(feature = "pq-pake")]
+    #[tokio::test]
+    async fn oquakeplus_host_verifier_no_password_at_host() {
+        use crate::descriptor::{ChannelPassword, PasswordMode};
+        use talkrypt_crypto::oquake_plus::{gen_verifier, KsfProfile};
+        let fabric = LoopbackFabric::new();
+        // One base descriptor (shared invite token ⇒ shared salt + root), then two views.
+        let base = ChatDescriptor::new(
+            TopologyKind::P2P,
+            Persistence::Ephemeral,
+            DEFAULT_SUITE_ID,
+            vec![],
+            "#oqp-v",
+        )
+        .with_password_mode(PasswordMode::OquakePlusStd);
+        let salt = base.oquakeplus_salt();
+
+        // Provision the host's verifier from the password (as an offline registration would),
+        // bound to the invite-derived salt and the protocol U/S.
+        let verifier =
+            gen_verifier(KsfProfile::Talkrypt, b"shared-oob-password", &salt, super::OQP_U, super::OQP_S)
+                .unwrap();
+        let record = crate::oquake_verifier::HostVerifierRecord {
+            chat_fp: [0u8; 32],
+            salt,
+            u: super::OQP_U.to_vec(),
+            s: super::OQP_S.to_vec(),
+            profile: KsfProfile::Talkrypt,
+            verifier,
+        };
+
+        // Host: NO password in its descriptor — only the injected sealed verifier.
+        let host_desc = base.clone(); // password: None
+        let (host, mut host_rx) = core_on(&fabric, "host", &host_desc);
+        host.set_host_verifier(record);
+        host.host().await.unwrap();
+
+        // Joiner: holds the password.
+        let joiner_desc = base.clone().with_password(Some(ChannelPassword::new("shared-oob-password")));
+        let (joiner, _jr) = core_on(&fabric, "joiner", &joiner_desc);
+        joiner.connect("host").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        joiner.send("hi-verifier").await.unwrap();
+        assert_eq!(next_message(&mut host_rx).await.0, "hi-verifier");
+
+        // A wrong-password joiner against the SAME host verifier fails closed.
+        let bad_desc = base.clone().with_password(Some(ChannelPassword::new("wrong")));
+        let (bad, _br) = core_on(&fabric, "joiner2", &bad_desc);
+        assert!(bad.connect("host").await.is_err(), "wrong password must fail closed");
     }
 
     /// Plan 0009 C-wire: two engines sharing a CpaceOquake password channel complete the
