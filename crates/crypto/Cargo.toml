@@ -34,6 +34,14 @@ crypto-bigint = { version = "0.7.10", optional = true, default-features = false 
 # contributes zero post-quantum security (the PQ guarantee rests on OQUAKE/ML-KEM).
 curve25519-dalek = { workspace = true, optional = true }
 
+# Optional KSFs for the augmented aPAKE verifier derivation (OQUAKE+, plan 0009 §8.1).
+# `scrypt` gives the draft's RECOMMENDED PC-KSF = scrypt(N=32768,r=8,p=1) for the byte-exact
+# Draft profile (App. E.3 KAT); `argon2` backs the Talkrypt profile's memory-hard KSF. Both
+# RustCrypto, vetted, enabled only by `pq-pake`. default-features off: we call the raw KDF,
+# not the PHC-string API.
+scrypt = { version = "0.11", optional = true, default-features = false }
+argon2 = { version = "0.5", optional = true, default-features = false, features = ["alloc"] }
+
 # Memory-hardening syscalls (mlock/munlock, madvise(DONTDUMP), prctl, setrlimit)
 # for RAM-capture mitigation. Unix only; on other targets the hardening calls
 # compile to no-ops. (SECURITY-AUDIT R-8.)
@@ -54,7 +62,7 @@ cnsa-sha2 = []
 # true fix, plan 0008). Pulls crypto-bigint for Kemeleon encoding of ML-KEM keys.
 # Additive — the default Argon2id password mode is unchanged and the known stable
 # state builds without this. Not externally audited; see docs/plans/0008-pq-pake.md.
-pq-pake = ["dep:crypto-bigint", "dep:curve25519-dalek"]
+pq-pake = ["dep:crypto-bigint", "dep:curve25519-dalek", "dep:scrypt", "dep:argon2"]
 # Expose thin wrappers around crate-private wire decoders (`Header`,
 # `BeaconBody`) so the out-of-tree `fuzz/` crate can exercise them. Off by
 # default; carries no behavior and nothing else depends on it. (SECURITY-AUDIT R-6.)

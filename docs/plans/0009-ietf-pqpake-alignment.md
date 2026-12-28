@@ -161,11 +161,30 @@ verifier**, not the password. This breaks talkrypt's symmetric descriptor and is
 - **Gate.** draft Appendix E.3 (OQUAKE+) / E.4 (CPaceOQUAKE+) KATs; self-consistency;
   fail-closed. A new attacker-reachable decoder (the confirmation challenge) ⇒ fuzz target.
 
-**Open architectural fork for E (needs a decision before building): where/how the host
-verifier is provisioned and stored**, given talkrypt's symmetric descriptor + zero-keys-in-
-repo invariants. The verifier is password-derived (not a long-term key) but host-held and
-sensitive; options include a runtime-only host-side `HostVerifier` struct built at chat
-creation vs. a sealed at-rest store. This changes the descriptor/engine surface materially.
+**Resolved fork (locked decision):** the host verifier is a **sealed at-rest store**, offered
+as an **optional layer** like the other custody backends. Built in three stages:
+
+- **E1 — crypto core (DONE, PR pending).** `crates/crypto/src/oquake_plus.rs`: the full §8.1
+  PAKE→aPAKE transform over the draft-conformant Tempo-OQUAKE — `GenVerifierMaterial`,
+  `DeriveKEMSeed`, `GenVerifier`, and the §8.1.2 password confirmation (`PC.Challenge` /
+  `PC.Respond` / `PC.Verify`) over **standard ML-KEM-1024**, composed as OQUAKE+
+  `init`/`respond`/`finish`/`verify` (3 messages). Two verifier-KSF profiles:
+  **`Draft`** = `scrypt(N=32768,r=8,p=1)` (draft §9.3.1 PC-KSF, byte-exact) and **`Talkrypt`**
+  = argon2id (memory-hard, project default). **Byte-exact gate: draft Appendix E.3** KAT
+  (`draft_e3_kat`) reproduces `v`, `seed`, `pk`, `msg1`, `msg2`, `msg3`, the inner-OQUAKE
+  key/th, `client_key==server_key`, and the final transcript hash. Plus honest-run agreement
+  (both profiles), wrong-password fail-closed, and `verify` rejecting a forged `msg3`. New
+  attacker-reachable decoders (`respond`/`finish`/`verify` parse peer `msg1`/`msg2`/`msg3`
+  pre-auth) ⇒ fuzz target `oquakeplus_decode`. `oquake_tempo` gained a DST-parameterized
+  entry (`init_ctx_dst`/`respond_ctx_dst`, since §9 says the outer DST applies throughout the
+  inner OQUAKE) and a transcript-hash output (`finish_th`, `TempoServer::th`); the balanced
+  E.2 KAT stays byte-exact. `scrypt`/`argon2` added under `pq-pake`.
+- **E2 — sealed at-rest `HostVerifier` store (next).** Persist `(salt, v, pk, kem_blind, U, S)`
+  per chat through the keyvault seal seam (like the other custody backends); off by default.
+- **E3 — descriptor asymmetry + engine wiring.** `OquakePlusStd` becomes `runtime_supported`:
+  host = server (loads the sealed verifier), joiner = client (invite carries `salt`+ids), the
+  engine `mode_handshake` runs the 3-message OQUAKE+ pre-phase and mixes its key into root0;
+  e2e test.
 
 ## Non-goals / guardrails
 

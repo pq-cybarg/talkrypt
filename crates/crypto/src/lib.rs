@@ -50,6 +50,11 @@ pub mod cpace_oquake;
 /// off-the-shelf ML-KEM (public seed in clear, split t-part password-masked). Plan 0010.
 #[cfg(feature = "pq-pake")]
 pub mod oquake_tempo;
+/// Experimental (feature `pq-pake`): OQUAKE+ — the augmented (host-stores-verifier) aPAKE
+/// obtained by the draft §8.1 PAKE-to-aPAKE transform over Tempo-OQUAKE. Off by default;
+/// see docs/plans/0009-ietf-pqpake-alignment.md.
+#[cfg(feature = "pq-pake")]
+pub mod oquake_plus;
 pub mod mls;
 pub mod noise;
 pub mod ratchet;
