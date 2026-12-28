@@ -55,9 +55,12 @@ ignore = [
   "RUSTSEC-2026-0441", # pin-utils — compile-time macro util (futures-util); no runtime I/O
   "RUSTSEC-2025-0141", # bincode 1.x/2.x — nym/dev transitive; NOT on the talkrypt wire path
   "RUSTSEC-2026-0192", # ttf-parser 0.25.1 — desktop-GUI; parses egui BUNDLED fonts only
-  "RUSTSEC-2026-0370", # zvariant — Linux-only zbus desktop-notification stack
-  "RUSTSEC-2026-0371", # zbus_names — Linux-only zbus stack
-  "RUSTSEC-2026-0372", # zvariant_derive — Linux-only zbus stack (proc-macro)
+  # (The former zvariant/zbus_names/zvariant_derive notices RUSTSEC-2026-0370/0371/0372 left
+  # the graph when secret-service 4 → 6 moved the Linux secret-store backend from zbus 4 to
+  # zbus 6.9.0 — which ALSO closed the only real vulnerability in this batch,
+  # RUSTSEC-2026-0724 (zbus < 6.9.0 D-Bus DoS). zbus 6 replaces zvariant with zocket/
+  # zcheapstr/zruntime, none currently flagged. Pruned per the "remove when the crate leaves
+  # the graph" rule above.)
   "RUSTSEC-2026-0374", # basic-toml — build-time codegen (askama → uniffi_bindgen)
   "RUSTSEC-2024-0449", # unsafe-libyaml — nym-only config YAML; OFF the content path (reviewed)
   # Surfaced by the Arti 0.42 -> 0.48 bump's refreshed dep graph (PR #123). Both are
