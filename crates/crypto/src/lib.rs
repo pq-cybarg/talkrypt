@@ -55,6 +55,10 @@ pub mod oquake_tempo;
 /// see docs/plans/0009-ietf-pqpake-alignment.md.
 #[cfg(feature = "pq-pake")]
 pub mod oquake_plus;
+/// Experimental (feature `pq-pake`): CpaceOquakePlus — the hybrid augmented aPAKE
+/// `CPace ∘ OQUAKE+` (draft §8.3). Off by default; see docs/plans/0009-ietf-pqpake-alignment.md.
+#[cfg(feature = "pq-pake")]
+pub mod cpace_oquake_plus;
 pub mod mls;
 pub mod noise;
 pub mod ratchet;

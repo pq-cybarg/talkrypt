@@ -369,13 +369,27 @@ pub fn init(
     secret_context: &[u8],
 ) -> Result<(PlusClient, Vec<u8>)> {
     let (v, seed) = gen_verifier_material(profile, prs, salt, u, s)?;
+    init_with_material(&v[..], &seed, public_context, secret_context)
+}
+
+/// Like [`init`] but with a PRE-DERIVED verifier material `(v, seed)` (from
+/// [`gen_verifier_material`]). The hybrid CPaceOQUAKE+ combiner derives `(v, seed)` once so it
+/// can key the CPace stage over the SAME `v` the inner OQUAKE+ uses (draft §8.3: CPaceOQUAKE
+/// runs over `v`, not the raw PRS, on both peers). Feeding the raw password to one stage and
+/// `v` to the other would make the peers disagree.
+pub fn init_with_material(
+    v: &[u8],
+    seed: &[u8; KEM_NSEED],
+    public_context: &[u8],
+    secret_context: &[u8],
+) -> Result<(PlusClient, Vec<u8>)> {
     let (tempo, msg1) = oquake_tempo::init_ctx_dst(
         &DST_OQUAKEPLUS_MLKEM1024,
-        &v[..],
+        v,
         public_context,
         secret_context,
     )?;
-    Ok((PlusClient { tempo, seed }, msg1))
+    Ok((PlusClient { tempo, seed: Zeroizing::new(*seed) }, msg1))
 }
 
 /// §8.2.2 `OQUAKE+.Respond`: run `OQUAKE.Respond(v, …)`, then `PC.Challenge` with the stored
