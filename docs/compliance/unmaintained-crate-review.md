@@ -40,14 +40,17 @@ engine runtime path** is acceptable as retain-reviewed; none is on it.
 | `bincode` | 1.3.3 / 2.0.1 | RUSTSEC-2025-0141 | transitive (nym / platform) serialization | nym/dev transitive | No on the talkrypt wire — talkrypt uses its own `wire` codecs, never bincode for peer frames | retain-reviewed |
 | `unsafe-libyaml` | 0.2.11 | RUSTSEC-2024-0449 | serde_yaml → nym-http-api-client → nym-sdk | nym-only config parse | **Scrutinized** — see note below | retain-reviewed (nym-gated) |
 | `ttf-parser` | 0.25.1 | RUSTSEC-2026-0192 | owned_ttf_parser → ab_glyph → egui → eframe | desktop-GUI font parse | No — parses egui's **bundled** fonts, not peer data | retain-reviewed |
-| `zvariant` | 4.2.0 | RUSTSEC-2026-0370 | zbus (Linux desktop notifications) | desktop-GUI, **Linux-only** | No — D-Bus to the local session notifier | retain-reviewed |
-| `zbus_names` | 3.0.0 | RUSTSEC-2026-0371 | zbus (Linux desktop notifications) | desktop-GUI, **Linux-only** | No | retain-reviewed |
-| `zvariant_derive` | 4.2.0 | RUSTSEC-2026-0372 | zbus (Linux desktop notifications) | compile-time (proc-macro), Linux-only | No | retain-reviewed |
+
+> **Resolved (2026-12-28).** The `zvariant` / `zbus_names` / `zvariant_derive` notices
+> (RUSTSEC-2026-0370/0371/0372) left the dependency graph when the Linux OS-keystore backend
+> `secret-service` was bumped 4 → 6, moving `zbus` 4 → **6.9.0**. That same bump closed the
+> only *vulnerability* in the 2026-12 batch, **RUSTSEC-2026-0724** (zbus < 6.9.0 D-Bus DoS).
+> zbus 6 replaces `zvariant` with `zocket`/`zcheapstr`/`zruntime`, none currently flagged.
 
 ## Per-crate review notes
 
 - **Compile-time proc-macros / codegen** (`paste`, `proc-macro-error2`,
-  `derivative`, `pin-utils`, `zvariant_derive`, and `basic-toml` at bindgen time):
+  `derivative`, `pin-utils`, and `basic-toml` at bindgen time):
   these run inside `rustc`/the build host and emit source; **no bytes they touch
   appear in the data path of the running binary.** "Unmaintained" here means
   feature-complete and archived (e.g. `paste`, `pin-utils` are classic
@@ -73,11 +76,6 @@ engine runtime path** is acceptable as retain-reviewed; none is on it.
   No code path loads a font supplied by a peer or read from attacker-writable
   storage. Desktop-GUI only; absent from CLI/TUI/mobile. Verdict: safe to carry.
 
-- **The zbus notification stack** (`zvariant`, `zbus_names`, `zvariant_derive`) is
-  Linux-desktop-only (session-bus "message received" notifications) and speaks
-  D-Bus to the local, already-trusted session daemon. Not present on macOS/Windows/
-  mobile, not on any network path. Verdict: safe to carry.
-
 ## Migration triggers (tracked, not closed)
 
 None of the above is fixable by talkrypt today — each is a transitive dependency of
@@ -91,8 +89,6 @@ upstream moving. They retire automatically when:
   upstream).
 - **`paste`** — when `fs-mistrust`/`pwd-grp` drop it (several Arti crates already
   have).
-- **zbus stack** — when `eframe`'s notification path moves to a maintained `zbus`
-  (4.x line is being revived upstream).
 - **`basic-toml`** — when `uniffi_bindgen`/`askama` update; build-time only, lowest
   priority.
 
