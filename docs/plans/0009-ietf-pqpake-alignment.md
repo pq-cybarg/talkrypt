@@ -1,8 +1,10 @@
 # Plan 0009 — IETF PQ-PAKE alignment (draft-vos-cfrg-pqpake)
 
-Status: **planning / survey** (no code yet). Experimental track, feature `pq-pake`,
-off by default. Follows plan 0008 (OQUAKE+ as implemented) and the formal work in
-`docs/formal/oquake-uc-proof.md`. NOT certified / accredited / audited.
+Status: **increments A–E implemented** (A–D merged #166–#175; E1 PR #177, E2/E3 stacked).
+Live selectable modes: `Argon2Fold`, `OquakePlus`, `Oquake`, `CpaceOquake`, and now
+`OquakePlusStd` (augmented aPAKE). Remaining: **F** — `CpaceOquakePlus` (hybrid augmented) +
+formal. Experimental track, feature `pq-pake`, off by default. Follows plan 0008 and the
+formal work in `docs/formal/oquake-uc-proof.md`. NOT certified / accredited / audited.
 
 ## Why this exists
 
@@ -188,10 +190,20 @@ as an **optional layer** like the other custody backends. Built in three stages:
   path fails to open (seal has no external-AAD hook). Off by default (feature `pq-pake`).
   Tests: seal/open round-trip, wrong-passphrase + tamper fail-closed, store put/get/remove,
   cross-chat-move rejected.
-- **E3 — descriptor asymmetry + engine wiring.** `OquakePlusStd` becomes `runtime_supported`:
-  host = server (loads the sealed verifier), joiner = client (invite carries `salt`+ids), the
-  engine `mode_handshake` runs the 3-message OQUAKE+ pre-phase and mixes its key into root0;
-  e2e test.
+- **E3 — descriptor + engine wiring (DONE).** `OquakePlusStd` is now `runtime_supported`. The
+  engine `mode_handshake` runs a 3-message OQUAKE+ pre-phase (`run_oquakeplus_prephase`:
+  joiner=client init/finish, host=server respond/verify) and mixes the key into `root0`
+  (`mix_oquakeplus_root`). The salt is derived deterministically from the invite token
+  (`descriptor::oquakeplus_salt`), and `U`/`S` are fixed protocol ids, so the symmetric
+  descriptor still works: the joiner holds the password; the host EITHER recomputes the
+  verifier from a password it holds OR, for the true aPAKE property, serves from a sealed
+  verifier injected via `Core::set_host_verifier` (the E2 store) with NO password. Missing
+  credentials fail CLOSED (no fall-through to a password-unbound root). e2e tests: symmetric
+  host-recomputes path, true-aPAKE host-verifier-no-password path, both with wrong-password
+  fail-closed; the fail-closed "unwired mode" test moves to `CpaceOquakePlus`.
+  **OquakePlusStd is now a live selectable mode.** (A full invite-format carry of `salt`/ids
+  for cross-implementation registration is a later polish; the deterministic-salt mapping is
+  self-consistent talkrypt-to-talkrypt.)
 
 ## Non-goals / guardrails
 
