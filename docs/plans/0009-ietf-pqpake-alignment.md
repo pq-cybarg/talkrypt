@@ -1,11 +1,12 @@
 # Plan 0009 — IETF PQ-PAKE alignment (draft-vos-cfrg-pqpake)
 
-Status: **COMPLETE — increments A–F implemented** (A–D merged #166–#175; E merged #177/#181/
-#182; F this PR). All six `PasswordMode`s are live, selectable, runtime-supported options:
-`Argon2Fold`, `OquakePlus`, `Oquake`, `CpaceOquake`, `OquakePlusStd` (augmented aPAKE), and
-`CpaceOquakePlus` (hybrid augmented aPAKE). Experimental track, feature `pq-pake`, off by
-default. Follows plan 0008 and the formal work in `docs/formal/oquake-uc-proof.md`. NOT
-certified / accredited / audited.
+Status: **COMPLETE (A–G)**. A–D merged #166–#175; E merged #177/#181/#182; F merged #183;
+G (X-Wing hybrid PC-KEM) this PR. All six `PasswordMode`s are live, selectable, runtime-
+supported options: `Argon2Fold`, `OquakePlus`, `Oquake`, `CpaceOquake`, `OquakePlusStd`
+(augmented aPAKE, ML-KEM-1024 confirmation), and `CpaceOquakePlus` (hybrid augmented aPAKE,
+**X-Wing** hybrid confirmation). Experimental track, feature `pq-pake`, off by default.
+Follows plan 0008 and the formal work in `docs/formal/oquake-uc-proof.md`. NOT certified /
+accredited / audited.
 
 ## Why this exists
 
@@ -240,6 +241,37 @@ half.
 
 **Plan 0009 is complete: all four draft PAKEs (OQUAKE, OQUAKE+, CPaceOQUAKE, CPaceOQUAKE+) are
 live selectable modes, plus the original EKE `OquakePlus`.**
+
+## Increment G — X-Wing hybrid PC-KEM (draft §9.5.1), DONE
+
+The augmented confirmation (§8.1.2) uses a KEM. The draft uses **ML-KEM-1024** for OQUAKE+ and
+the **hybrid X-Wing** (ML-KEM-768 ⊕ X25519) for CPaceOQUAKE+ (§9.5.1), so the confirmation is
+hidden against both a classical and a quantum attacker.
+
+- **`crates/crypto/src/xwing.rs`** — X-Wing (draft-connolly-cfrg-xwing-kem) on the vetted
+  `ml-kem` (ML-KEM-768) + `x25519-dalek` primitives with X-Wing's SHA3-256 combiner. Implements
+  the **derandomized** key-gen/encaps (`GenerateKeyPairDerand`/`EncapsulateDerand`) the draft
+  §4.1 requires (seed used directly, not the HPKE-style hashed DeriveKeyPair). **Byte-exact to
+  the X-Wing draft KAT** (`draft_kat`): seed→pk, (pk,eseed)→(ct,ss), decaps→ss. Plus random
+  round-trip + typed length errors.
+- **PC-KEM parameterization.** `oquake_plus` gains `pub enum PcKem { MlKem1024, XWing }`; the
+  registration (`GenVerifierMaterial`/`DeriveKEMSeed`/`GenVerifier`) and PC
+  (`Challenge`/`Respond`) are generic over it (dynamic `Nseed`/`Nct`/`Npk`; `Verifier` carries
+  its `kem`). ML-KEM-1024 stays the default so the **Appendix E.3 KAT remains byte-exact**.
+  `oquake_plus::init`/`gen_verifier`/`gen_verifier_material`/`init_with_material` and the
+  CpaceOquakePlus combiner thread the `PcKem`.
+- **Engine defaults.** `OquakePlusStd` → ML-KEM-1024 (draft §9.3.1); `CpaceOquakePlus` →
+  **X-Wing** (draft §9.5.1) — so the hybrid augmented mode now has a hybrid-classical+PQ
+  confirmation end-to-end. The E2 sealed `HostVerifierRecord` codec gains a PC-KEM tag (magic
+  bumped `TKVFY1`→`TKVFY2`) and stores the variable-length pk.
+- **Tests / fuzzing.** OQUAKE+ and CpaceOquakePlus crypto agreement + wrong-password
+  fail-closed run for BOTH PC-KEMs; the engine CpaceOquakePlus e2e now exercises X-Wing (incl.
+  the host-verifier-no-password path); the E2 store has an X-Wing round-trip test; the
+  `oquakeplus_decode` fuzz target exercises both PC-KEMs' decoders.
+- **Scope honesty.** This delivers X-Wing as a *selectable, draft-conformant confirmation KEM*.
+  Full byte-interop with draft Appendix **E.5** (the combined CPaceOQUAKE+ vector) additionally
+  requires CPace-**X25519**+SHA-512 (we use Ristretto255), the draft's exact combiner KDF, and
+  the §C.5 message encodings — out of scope here; the combined output stays a talkrypt profile.
 
 ## Non-goals / guardrails
 

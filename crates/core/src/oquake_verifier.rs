@@ -19,18 +19,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use talkrypt_crypto::oquake_plus::{KsfProfile, Verifier};
+use talkrypt_crypto::oquake_plus::{KsfProfile, PcKem, Verifier};
 use talkrypt_wire::{Reader, Writer};
 use zeroize::Zeroizing;
 
 use crate::error::{CoreError, Result};
 use crate::seal::{seal, unseal, KeyWrapper, SealOptions};
 
-const REC_MAGIC: &[u8] = b"TKVFY1";
+const REC_MAGIC: &[u8] = b"TKVFY2"; // v2: adds the PC-KEM tag (v1 was ML-KEM-1024-only)
 const SALT_LEN: usize = 32;
 const V_LEN: usize = 32;
 const KEM_BLIND_LEN: usize = 32;
-const PK_LEN: usize = 1568; // standard ML-KEM-1024 encapsulation key
 const VERIFIERS_SUBDIR: &str = "verifiers";
 
 fn profile_tag(p: KsfProfile) -> u8 {
@@ -44,6 +43,27 @@ fn profile_from_tag(t: u8) -> Result<KsfProfile> {
         1 => Ok(KsfProfile::Draft),
         2 => Ok(KsfProfile::Talkrypt),
         _ => Err(CoreError::Seal("host-verifier: unknown KSF profile tag")),
+    }
+}
+
+fn kem_tag(k: PcKem) -> u8 {
+    match k {
+        PcKem::MlKem1024 => 1,
+        PcKem::XWing => 2,
+    }
+}
+fn kem_from_tag(t: u8) -> Result<PcKem> {
+    match t {
+        1 => Ok(PcKem::MlKem1024),
+        2 => Ok(PcKem::XWing),
+        _ => Err(CoreError::Seal("host-verifier: unknown PC-KEM tag")),
+    }
+}
+/// Expected verifier public-key length for a PC-KEM (ML-KEM-1024 = 1568, X-Wing = 1216).
+fn npk(k: PcKem) -> usize {
+    match k {
+        PcKem::MlKem1024 => 1568,
+        PcKem::XWing => 1216,
     }
 }
 
@@ -73,6 +93,7 @@ impl HostVerifierRecord {
         let mut w = Writer::new();
         w.put_bytes(REC_MAGIC);
         w.put_u8(profile_tag(self.profile));
+        w.put_u8(kem_tag(self.verifier.kem));
         w.put_bytes(&self.chat_fp);
         w.put_bytes(&self.salt);
         w.put_bytes(&self.u);
@@ -94,6 +115,9 @@ impl HostVerifierRecord {
         let profile = profile_from_tag(
             r.get_u8().map_err(|_| CoreError::Seal("host-verifier: truncated profile"))?,
         )?;
+        let kem = kem_from_tag(
+            r.get_u8().map_err(|_| CoreError::Seal("host-verifier: truncated kem"))?,
+        )?;
         let fixed = |r: &mut Reader, n: usize, what| -> Result<Vec<u8>> {
             let b = r.get_bytes().map_err(|_| CoreError::Seal(what))?;
             if b.len() != n {
@@ -108,7 +132,7 @@ impl HostVerifierRecord {
         let u = r.get_bytes().map_err(|_| CoreError::Seal("host-verifier: U"))?.to_vec();
         let s = r.get_bytes().map_err(|_| CoreError::Seal("host-verifier: S"))?.to_vec();
         let v: [u8; V_LEN] = fixed(&mut r, V_LEN, "host-verifier: v")?.try_into().unwrap();
-        let pk = fixed(&mut r, PK_LEN, "host-verifier: pk")?;
+        let pk = fixed(&mut r, npk(kem), "host-verifier: pk")?;
         let kem_blind: [u8; KEM_BLIND_LEN] =
             fixed(&mut r, KEM_BLIND_LEN, "host-verifier: kem_blind")?.try_into().unwrap();
         Ok(HostVerifierRecord {
@@ -117,7 +141,7 @@ impl HostVerifierRecord {
             u,
             s,
             profile,
-            verifier: Verifier { v: Zeroizing::new(v), pk, kem_blind },
+            verifier: Verifier { v: Zeroizing::new(v), pk, kem_blind, kem },
         })
     }
 }
@@ -223,9 +247,10 @@ mod tests {
     use super::*;
     use talkrypt_crypto::oquake_plus;
 
-    fn record(chat: &str) -> HostVerifierRecord {
+    fn record_kem(chat: &str, kem: PcKem) -> HostVerifierRecord {
         let verifier = oquake_plus::gen_verifier(
             KsfProfile::Talkrypt,
+            kem,
             b"host-knows-this-at-registration",
             &[3u8; 32],
             b"client",
@@ -241,6 +266,9 @@ mod tests {
             verifier,
         }
     }
+    fn record(chat: &str) -> HostVerifierRecord {
+        record_kem(chat, PcKem::MlKem1024)
+    }
 
     #[test]
     fn seal_open_round_trip() {
@@ -254,6 +282,21 @@ mod tests {
         assert_eq!(back.salt, rec.salt);
         assert_eq!(back.u, rec.u);
         assert_eq!(back.profile, rec.profile);
+        assert_eq!(back.verifier.kem, rec.verifier.kem);
+    }
+
+    /// A record whose verifier uses the X-Wing PC-KEM (shorter 1216-byte pk) round-trips —
+    /// the KEM tag and variable pk length survive sealing.
+    #[test]
+    fn seal_open_round_trip_xwing() {
+        let rec = record_kem("chat-xw", PcKem::XWing);
+        assert_eq!(rec.verifier.pk.len(), 1216);
+        let blob = seal_record(&rec, SealOptions { passphrase: Some(b"pw"), ..Default::default() })
+            .unwrap();
+        let back = open_record(&blob, Some(b"pw"), None).unwrap();
+        assert_eq!(back.verifier.kem, PcKem::XWing);
+        assert_eq!(back.verifier.pk, rec.verifier.pk);
+        assert_eq!(back.verifier.v[..], rec.verifier.v[..]);
     }
 
     #[test]

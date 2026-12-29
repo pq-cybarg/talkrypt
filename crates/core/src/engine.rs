@@ -3958,6 +3958,8 @@ async fn run_oquakeplus_prephase(
 ) -> Result<[u8; 32]> {
     use talkrypt_crypto::oquake_plus as oqp;
     const PROFILE: oqp::KsfProfile = oqp::KsfProfile::Talkrypt;
+    // OquakePlusStd uses the pure-PQ ML-KEM-1024 confirmation KEM (draft §9.3.1).
+    const KEM: oqp::PcKem = oqp::PcKem::MlKem1024;
     let auth = |_| crate::error::CoreError::PeerAuthFailed;
     let salt = inner.descriptor.oquakeplus_salt();
 
@@ -3967,7 +3969,7 @@ async fn run_oquakeplus_prephase(
             .raw_password()
             .ok_or(crate::error::CoreError::PeerAuthFailed)?;
         let (client, msg1) =
-            oqp::init(PROFILE, prs, &salt, OQP_U, OQP_S, public_context, b"").map_err(auth)?;
+            oqp::init(PROFILE, KEM, prs, &salt, OQP_U, OQP_S, public_context, b"").map_err(auth)?;
         stream.send_frame(&msg1).await?;
         let msg2 = stream.recv_frame().await?;
         let (ck, msg3, _th) = oqp::finish(&client, &msg2).map_err(auth)?;
@@ -3983,7 +3985,7 @@ async fn run_oquakeplus_prephase(
                 .descriptor
                 .raw_password()
                 .ok_or(crate::error::CoreError::PeerAuthFailed)?;
-            oqp::gen_verifier(PROFILE, prs, &salt, OQP_U, OQP_S).map_err(auth)?
+            oqp::gen_verifier(PROFILE, KEM, prs, &salt, OQP_U, OQP_S).map_err(auth)?
         };
         let msg1 = stream.recv_frame().await?;
         let (server, msg2) = oqp::respond(&verifier, public_context, b"", &msg1).map_err(auth)?;
@@ -4015,7 +4017,10 @@ async fn run_cpaceoquakeplus_prephase(
 ) -> Result<[u8; 32]> {
     use talkrypt_crypto::cpace::Profile;
     use talkrypt_crypto::cpace_oquake_plus as cop;
-    use talkrypt_crypto::oquake_plus::{self as oqp, KsfProfile};
+    use talkrypt_crypto::oquake_plus::{self as oqp, KsfProfile, PcKem};
+    // CPaceOQUAKE+ uses the hybrid X-Wing confirmation KEM (draft §9.5.1) — classical+PQ
+    // password hiding in the confirmation to match the CPace hybrid half.
+    const KEM: PcKem = PcKem::XWing;
     let ci = b"talkrypt-cpaceoquakeplus-v1";
     let auth = |_| crate::error::CoreError::PeerAuthFailed;
     let salt = inner.descriptor.oquakeplus_salt();
@@ -4026,7 +4031,7 @@ async fn run_cpaceoquakeplus_prephase(
             .raw_password()
             .ok_or(crate::error::CoreError::PeerAuthFailed)?;
         let (mut st, ya) =
-            cop::initiator_start(KsfProfile::Talkrypt, Profile::Talkrypt, prs, &salt, OQP_U, OQP_S, ci, sid, b"I")
+            cop::initiator_start(KsfProfile::Talkrypt, KEM, Profile::Talkrypt, prs, &salt, OQP_U, OQP_S, ci, sid, b"I")
                 .map_err(auth)?;
         stream.send_frame(&ya).await?;
         let yb = stream.recv_frame().await?;
@@ -4045,7 +4050,7 @@ async fn run_cpaceoquakeplus_prephase(
                 .descriptor
                 .raw_password()
                 .ok_or(crate::error::CoreError::PeerAuthFailed)?;
-            oqp::gen_verifier(KsfProfile::Talkrypt, prs, &salt, OQP_U, OQP_S).map_err(auth)?
+            oqp::gen_verifier(KsfProfile::Talkrypt, KEM, prs, &salt, OQP_U, OQP_S).map_err(auth)?
         };
         let (mut st, yb) = cop::responder_start(Profile::Talkrypt, &verifier, ci, sid, b"R");
         let ya = stream.recv_frame().await?;
@@ -6437,7 +6442,7 @@ mod tests {
     #[tokio::test]
     async fn oquakeplus_host_verifier_no_password_at_host() {
         use crate::descriptor::{ChannelPassword, PasswordMode};
-        use talkrypt_crypto::oquake_plus::{gen_verifier, KsfProfile};
+        use talkrypt_crypto::oquake_plus::{gen_verifier, KsfProfile, PcKem};
         let fabric = LoopbackFabric::new();
         // One base descriptor (shared invite token ⇒ shared salt + root), then two views.
         let base = ChatDescriptor::new(
@@ -6451,9 +6456,9 @@ mod tests {
         let salt = base.oquakeplus_salt();
 
         // Provision the host's verifier from the password (as an offline registration would),
-        // bound to the invite-derived salt and the protocol U/S.
+        // bound to the invite-derived salt and the protocol U/S. OquakePlusStd = ML-KEM-1024.
         let verifier =
-            gen_verifier(KsfProfile::Talkrypt, b"shared-oob-password", &salt, super::OQP_U, super::OQP_S)
+            gen_verifier(KsfProfile::Talkrypt, PcKem::MlKem1024, b"shared-oob-password", &salt, super::OQP_U, super::OQP_S)
                 .unwrap();
         let record = crate::oquake_verifier::HostVerifierRecord {
             chat_fp: [0u8; 32],
@@ -6492,7 +6497,7 @@ mod tests {
     #[tokio::test]
     async fn cpaceoquakeplus_password_handshake_end_to_end() {
         use crate::descriptor::{ChannelPassword, PasswordMode};
-        use talkrypt_crypto::oquake_plus::{gen_verifier, KsfProfile};
+        use talkrypt_crypto::oquake_plus::{gen_verifier, KsfProfile, PcKem};
         let fabric = LoopbackFabric::new();
         let desc = ChatDescriptor::new(
             TopologyKind::P2P,
@@ -6528,8 +6533,9 @@ mod tests {
         )
         .with_password_mode(PasswordMode::CpaceOquakePlus);
         let salt = base.oquakeplus_salt();
+        // CpaceOquakePlus uses the X-Wing hybrid confirmation KEM (matches the engine default).
         let verifier =
-            gen_verifier(KsfProfile::Talkrypt, b"shared-oob-password", &salt, super::OQP_U, super::OQP_S)
+            gen_verifier(KsfProfile::Talkrypt, PcKem::XWing, b"shared-oob-password", &salt, super::OQP_U, super::OQP_S)
                 .unwrap();
         let record = crate::oquake_verifier::HostVerifierRecord {
             chat_fp: [0u8; 32],
