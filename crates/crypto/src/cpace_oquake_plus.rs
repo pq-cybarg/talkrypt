@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 
 use crate::cpace::{self, CpaceState, Profile};
 use crate::error::Result;
-use crate::oquake_plus::{self, KsfProfile, PlusClient, PlusServer, Verifier};
+use crate::oquake_plus::{self, KsfProfile, PcKem, PlusClient, PlusServer, Verifier};
 
 /// Combined session-key length.
 pub const KEY_LEN: usize = 32;
@@ -58,8 +58,9 @@ fn final_key(key2: &[u8; 32], th2v: &[u8; 32], key1: &[u8; 32]) -> Zeroizing<[u8
 /// Initiator (client/joiner) state machine. Holds the password-derived material through
 /// `oquake_plus` (the client runs OQUAKE+ `init`/`finish`).
 pub struct Initiator {
+    kem: PcKem,
     v: Zeroizing<[u8; 32]>,
-    seed: Zeroizing<[u8; 64]>,
+    seed: Zeroizing<Vec<u8>>,
     cpace: CpaceState,
     key1: Option<Zeroizing<[u8; 32]>>,
     th1: Option<[u8; 32]>,
@@ -85,6 +86,7 @@ pub struct Responder {
 #[allow(clippy::too_many_arguments)]
 pub fn initiator_start(
     profile: KsfProfile,
+    kem: PcKem,
     cpace_profile: Profile,
     prs: &[u8],
     salt: &[u8; 32],
@@ -97,11 +99,11 @@ pub fn initiator_start(
     // Derive the verifier material ONCE, then run CPace over the verifier's `v` (not the raw
     // password) — the inner OQUAKE+ stage uses the same `v`, and the host keys CPace over its
     // stored `v`, so all three agree (draft §8.3).
-    let (v, seed) = oquake_plus::gen_verifier_material(profile, prs, salt, u, s)?;
+    let (v, seed) = oquake_plus::gen_verifier_material(profile, kem, prs, salt, u, s)?;
     let st = cpace::start(cpace_profile, &v[..], ci, sid, ad);
     let ya = st.message();
     Ok((
-        Initiator { v, seed, cpace: st, key1: None, th1: None, plus: None, msg1: Vec::new(), msg2: Vec::new() },
+        Initiator { kem, v, seed, cpace: st, key1: None, th1: None, plus: None, msg1: Vec::new(), msg2: Vec::new() },
         ya,
     ))
 }
@@ -137,7 +139,7 @@ pub fn responder_start(
 /// `public_context = th1`, `secret_context = key1` (§7 chaining). Returns OQUAKE+ `msg1`.
 pub fn initiator_recv_yb(i: &mut Initiator, yb: &[u8], peer_ad: &[u8]) -> Result<Vec<u8>> {
     let (key1, th1) = cpace::finish_ex(&i.cpace, yb, peer_ad)?;
-    let (plus, msg1) = oquake_plus::init_with_material(&i.v[..], &i.seed, &th1, &key1[..])?;
+    let (plus, msg1) = oquake_plus::init_with_material(i.kem, &i.v[..], &i.seed, &th1, &key1[..])?;
     i.key1 = Some(key1);
     i.th1 = Some(th1);
     i.plus = Some(plus);
@@ -201,16 +203,17 @@ mod tests {
 
     #[allow(clippy::type_complexity)]
     fn run(
+        kem: PcKem,
         cpace_profile: Profile,
         prs_i: &[u8],
         prs_host: &[u8],
     ) -> Result<(Zeroizing<[u8; KEY_LEN]>, Zeroizing<[u8; KEY_LEN]>)> {
         let (salt, u, s) = ([5u8; 32], b"client".as_ref(), b"server".as_ref());
         // Host registers a verifier from the (host-side) password at setup.
-        let verifier = oquake_plus::gen_verifier(KsfProfile::Talkrypt, prs_host, &salt, u, s)?;
+        let verifier = oquake_plus::gen_verifier(KsfProfile::Talkrypt, kem, prs_host, &salt, u, s)?;
         let (ci, sid) = (b"chan", b"sid-cpaceoquakeplus");
         let (mut i, ya) =
-            initiator_start(KsfProfile::Talkrypt, cpace_profile, prs_i, &salt, u, s, ci, sid, b"I")?;
+            initiator_start(KsfProfile::Talkrypt, kem, cpace_profile, prs_i, &salt, u, s, ci, sid, b"I")?;
         let (mut r, yb) = responder_start(cpace_profile, &verifier, ci, sid, b"R");
         let msg1 = initiator_recv_yb(&mut i, &yb, b"R")?;
         responder_recv_ya(&mut r, &ya, b"I")?;
@@ -221,21 +224,26 @@ mod tests {
         Ok((ki, kr))
     }
 
-    /// Honest run: both sides derive the same combined key, for both CPace hash profiles.
+    /// Honest run: both sides derive the same combined key, for both CPace hash profiles AND
+    /// both PC-KEMs (ML-KEM-1024 and the draft's hybrid X-Wing).
     #[test]
     fn agreement_both_profiles() {
-        for profile in [Profile::Talkrypt, Profile::Draft] {
-            let (ki, kr) = run(profile, b"correct horse battery", b"correct horse battery").unwrap();
-            assert_eq!(*ki, *kr, "{profile:?}: CpaceOquakePlus must agree");
-            assert_ne!(*ki, [0u8; KEY_LEN]);
+        for kem in [PcKem::MlKem1024, PcKem::XWing] {
+            for profile in [Profile::Talkrypt, Profile::Draft] {
+                let (ki, kr) = run(kem, profile, b"correct horse battery", b"correct horse battery").unwrap();
+                assert_eq!(*ki, *kr, "{kem:?}/{profile:?}: CpaceOquakePlus must agree");
+                assert_ne!(*ki, [0u8; KEY_LEN]);
+            }
         }
     }
 
-    /// A wrong client password fails CLOSED at the stage-2 confirmation.
+    /// A wrong client password fails CLOSED at the stage-2 confirmation (both PC-KEMs).
     #[test]
     fn wrong_password_fails_closed() {
-        let r = run(Profile::Draft, b"password-A", b"password-B");
-        assert!(r.is_err(), "mismatched password must fail closed, got agreement");
+        for kem in [PcKem::MlKem1024, PcKem::XWing] {
+            let r = run(kem, Profile::Draft, b"password-A", b"password-B");
+            assert!(r.is_err(), "{kem:?}: mismatched password must fail closed, got agreement");
+        }
     }
 
     /// Internal determinism lock: the combiner sub-derivations don't silently change.

@@ -59,6 +59,10 @@ pub mod oquake_plus;
 /// `CPace ∘ OQUAKE+` (draft §8.3). Off by default; see docs/plans/0009-ietf-pqpake-alignment.md.
 #[cfg(feature = "pq-pake")]
 pub mod cpace_oquake_plus;
+/// Experimental (feature `pq-pake`): X-Wing hybrid KEM (ML-KEM-768 ⊕ X25519) — the hybrid
+/// password-confirmation KEM option for the augmented PAKEs (draft §9.5.1). Off by default.
+#[cfg(feature = "pq-pake")]
+pub mod xwing;
 pub mod mls;
 pub mod noise;
 pub mod ratchet;

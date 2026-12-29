@@ -44,20 +44,25 @@ pub const DST_OQUAKEPLUS_MLKEM1024: [u8; 32] = [
 const NV: usize = 32; // |v|
 const NKC: usize = 32; // |confirm tag|
 const NKEY: usize = 32; // |session key|
-const NCT: usize = 1568; // ML-KEM-1024 ciphertext length (standard, PC KEM)
-const KEM_NSEED: usize = 64; // ML-KEM-1024 DeriveKeyPair seed length (d ‖ z)
 const KEM_BLIND_LEN: usize = 32;
 
-/// `challenge = enc_c ‖ client_confirm`, where `enc_c` masks `ct ‖ kem_blind`.
-const ENC_C_LEN: usize = NCT + KEM_BLIND_LEN; // 1600
-const CHALLENGE_LEN: usize = ENC_C_LEN + NKC; // 1632
-/// `msg2 = oquake_resp ‖ challenge` = (ct ‖ h) ‖ (enc_c ‖ client_confirm).
-pub const MSG2_LEN: usize = oquake_tempo::MSG2_LEN + CHALLENGE_LEN; // 1600 + 1632 = 3232
 /// `msg3 = server_confirm`.
 pub const MSG3_LEN: usize = NKC;
 
-/// `(v, seed)` derived by the verifier KSF.
-type VerifierMaterial = (Zeroizing<[u8; NV]>, Zeroizing<[u8; KEM_NSEED]>);
+// PC message sizing is per-KEM (ML-KEM-1024 vs X-Wing differ): `enc_c` masks `ct ‖ kem_blind`.
+fn enc_c_len(kem: PcKem) -> usize {
+    kem.nct() + KEM_BLIND_LEN
+}
+fn challenge_len(kem: PcKem) -> usize {
+    enc_c_len(kem) + NKC
+}
+/// `msg2 = oquake_resp ‖ challenge` length for a given PC-KEM.
+pub fn msg2_len(kem: PcKem) -> usize {
+    oquake_tempo::MSG2_LEN + challenge_len(kem)
+}
+
+/// `(v, seed)` derived by the verifier KSF (`seed` is `KEM.Nseed` bytes — KEM-dependent).
+type VerifierMaterial = (Zeroizing<[u8; NV]>, Zeroizing<Vec<u8>>);
 /// `(session_key, confirm_msg, transcript_hash)` returned by Finish / PC.Respond.
 type SessionOutput = (Zeroizing<[u8; NKEY]>, [u8; NKC], [u8; 32]);
 
@@ -71,6 +76,108 @@ pub enum KsfProfile {
     /// Project profile: argon2id (memory-hard; stronger GPU/ASIC resistance). NOT byte-exact
     /// to the draft vectors; interoperates only talkrypt-to-talkrypt.
     Talkrypt,
+}
+
+/// The password-confirmation KEM (draft §8.1.2 / §9). `MlKem1024` (pure PQ) is the OQUAKE+
+/// default and byte-exact to Appendix E.3; `XWing` (ML-KEM-768 ⊕ X25519 hybrid) is the
+/// draft's CPaceOQUAKE+ choice (§9.5.1), giving a hybrid-classical+PQ confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcKem {
+    /// ML-KEM-1024: `Nseed = 64`, `Nct = 1568`, `Npk = 1568`.
+    MlKem1024,
+    /// X-Wing hybrid: `Nseed = 32`, `Nct = 1120`, `Npk = 1216`.
+    XWing,
+}
+
+impl PcKem {
+    /// `KEM.Nseed` — the DeriveKEMSeed / DeriveKeyPair seed length.
+    pub fn nseed(self) -> usize {
+        match self {
+            PcKem::MlKem1024 => 64,
+            PcKem::XWing => crate::xwing::NSEED,
+        }
+    }
+    /// `KEM.Nct` — the ciphertext length carried (masked) in the confirmation challenge.
+    fn nct(self) -> usize {
+        match self {
+            PcKem::MlKem1024 => 1568,
+            PcKem::XWing => crate::xwing::NCT,
+        }
+    }
+
+    /// `DeriveKeyPair(kem_seed)` → the public key bytes stored in the verifier.
+    fn derive_pk(self, kem_seed: &[u8]) -> Vec<u8> {
+        match self {
+            PcKem::MlKem1024 => {
+                let d = ml_kem::B32::try_from(&kem_seed[..32]).expect("32");
+                let z = ml_kem::B32::try_from(&kem_seed[32..64]).expect("32");
+                let (_dk, ek) = MlKem1024::generate_deterministic(&d, &z);
+                ek.as_bytes().as_slice().to_vec()
+            }
+            PcKem::XWing => {
+                let seed: [u8; 32] = kem_seed[..32].try_into().expect("32");
+                crate::xwing::generate_keypair_derand(&seed).0.to_vec()
+            }
+        }
+    }
+
+    /// `Encaps(pk)` → `(ct, shared_secret)`. `rand = Some` fixes the KEM encapsulation
+    /// randomness (KAT): 32 bytes for ML-KEM (the message `m`), 64 for X-Wing (`eseed`).
+    fn encaps(self, pk: &[u8], rand: Option<&[u8]>) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+        match self {
+            PcKem::MlKem1024 => {
+                let encoded = Encoded::<KemEk>::try_from(pk)
+                    .map_err(|_| CryptoError::Malformed("oquake+: verifier pk length"))?;
+                let ek = KemEk::from_bytes(&encoded);
+                let (ct, k) = match rand {
+                    Some(m) => {
+                        let m: [u8; 32] =
+                            m.try_into().map_err(|_| CryptoError::Malformed("oquake+: encaps rand"))?;
+                        ek.encapsulate_deterministic(&m.into())
+                            .map_err(|_| CryptoError::Malformed("oquake+: det encaps"))?
+                    }
+                    None => ek
+                        .encapsulate(&mut crate::rng::SecureRng::new())
+                        .map_err(|_| CryptoError::Malformed("oquake+: encaps"))?,
+                };
+                let ss = Zeroizing::new(*<&[u8; 32]>::try_from(k.as_slice()).expect("ss len"));
+                Ok((ct.as_slice().to_vec(), ss))
+            }
+            PcKem::XWing => {
+                let mut eseed = Zeroizing::new([0u8; crate::xwing::NESEED]);
+                match rand {
+                    Some(r) => {
+                        if r.len() != crate::xwing::NESEED {
+                            return Err(CryptoError::Malformed("oquake+: xwing encaps rand"));
+                        }
+                        eseed.copy_from_slice(r);
+                    }
+                    None => crate::fill_secure(&mut *eseed),
+                }
+                let (ct, ss) = crate::xwing::encapsulate_derand(pk, &eseed)?;
+                Ok((ct.to_vec(), ss))
+            }
+        }
+    }
+
+    /// `Decaps(ct, DeriveKeyPair(kem_seed).sk)` → shared secret. Fails closed.
+    fn decaps(self, kem_seed: &[u8], ct: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        match self {
+            PcKem::MlKem1024 => {
+                let d = ml_kem::B32::try_from(&kem_seed[..32]).expect("32");
+                let z = ml_kem::B32::try_from(&kem_seed[32..64]).expect("32");
+                let (dk, _ek) = MlKem1024::generate_deterministic(&d, &z);
+                let ct = Ciphertext::<MlKem1024>::try_from(ct)
+                    .map_err(|_| CryptoError::Malformed("oquake+: recovered ct length"))?;
+                let k = dk.decapsulate(&ct).map_err(|_| CryptoError::DecryptionFailed)?;
+                Ok(Zeroizing::new(*<&[u8; 32]>::try_from(k.as_slice()).expect("ss len")))
+            }
+            PcKem::XWing => {
+                let seed: [u8; 32] = kem_seed[..32].try_into().expect("32");
+                crate::xwing::decapsulate(ct, &crate::xwing::XWingSecret::from_seed(&seed))
+            }
+        }
+    }
 }
 
 // ---- HKDF-SHA-256 Extract/Expand (the draft's configured KDF: PAKE-KDF and PC-KDF) ----
@@ -121,6 +228,7 @@ fn th(label: &[u8], fields: &[&[u8]]) -> [u8; 32] {
 /// Nv bytes, `seed` the remaining KEM.Nseed. Returns `(v, seed)`.
 pub fn gen_verifier_material(
     profile: KsfProfile,
+    kem: PcKem,
     prs: &[u8],
     salt: &[u8],
     u: &[u8],
@@ -132,13 +240,12 @@ pub fn gen_verifier_material(
     lv(&mut ikm, s);
     let ksf_input = extract(&dcat(&[b"KSF"]), &ikm);
 
-    let mut material = Zeroizing::new([0u8; NV + KEM_NSEED]);
-    ksf_stretch(profile, &ksf_input[..], salt, &mut *material)?;
+    let mut material = Zeroizing::new(vec![0u8; NV + kem.nseed()]);
+    ksf_stretch(profile, &ksf_input[..], salt, &mut material)?;
 
     let mut v = Zeroizing::new([0u8; NV]);
     v.copy_from_slice(&material[..NV]);
-    let mut seed = Zeroizing::new([0u8; KEM_NSEED]);
-    seed.copy_from_slice(&material[NV..]);
+    let seed = Zeroizing::new(material[NV..].to_vec());
     Ok((v, seed))
 }
 
@@ -170,40 +277,32 @@ fn ksf_stretch(profile: KsfProfile, input: &[u8], salt: &[u8], out: &mut [u8]) -
 /// §8.1.1.1 `DeriveKEMSeed`: `prk = KDF.Extract(seed, DST ‖ "KEMSeed" ‖ kem_blind)`, then
 /// `KDF.Expand(prk, DST ‖ "kem_seed", KEM.Nseed)`. Binds the registered `kem_blind` into the
 /// standard-ML-KEM key derivation so a verifier leak alone does not reveal the key pair.
-fn derive_kem_seed(seed: &[u8], kem_blind: &[u8]) -> Zeroizing<[u8; KEM_NSEED]> {
+fn derive_kem_seed(kem: PcKem, seed: &[u8], kem_blind: &[u8]) -> Zeroizing<Vec<u8>> {
     let prk = extract(seed, &dcat(&[b"KEMSeed", kem_blind]));
-    let mut out = Zeroizing::new([0u8; KEM_NSEED]);
-    expand(&*prk, &dcat(&[b"kem_seed"]), &mut *out);
+    let mut out = Zeroizing::new(vec![0u8; kem.nseed()]);
+    expand(&*prk, &dcat(&[b"kem_seed"]), &mut out);
     out
 }
 
-/// Standard ML-KEM-1024 `DeriveKeyPair(kem_seed)` = `generate_deterministic(d, z)` with
-/// `kem_seed = d ‖ z` (each 32 bytes). Returns `(pk_bytes, dk)`.
-fn kem_derive_keypair(
-    kem_seed: &[u8; KEM_NSEED],
-) -> (Vec<u8>, <MlKem1024 as KemCore>::DecapsulationKey) {
-    let d = ml_kem::B32::try_from(&kem_seed[..32]).expect("32");
-    let z = ml_kem::B32::try_from(&kem_seed[32..]).expect("32");
-    let (dk, ek) = MlKem1024::generate_deterministic(&d, &z);
-    (ek.as_bytes().as_slice().to_vec(), dk)
-}
-
-/// The registered verifier (§8.1.1.1). The host stores `(salt, v, pk, kem_blind)` and MUST
-/// NOT store the password or `seed`.
+/// The registered verifier (§8.1.1.1). The host stores `(salt, v, pk, kem_blind, kem)` and
+/// MUST NOT store the password or `seed`.
 #[derive(Clone)]
 pub struct Verifier {
     /// First verifier part; the symmetric OQUAKE runs keyed by this (in place of the PRS).
     pub v: Zeroizing<[u8; NV]>,
-    /// Standard ML-KEM-1024 public key (1568 bytes) used to carry the confirmation challenge.
+    /// The confirmation KEM's public key (ML-KEM-1024 = 1568 B, X-Wing = 1216 B).
     pub pk: Vec<u8>,
     /// 32-byte secret blinding value; sent to the client only encrypted, during confirmation.
     pub kem_blind: [u8; KEM_BLIND_LEN],
+    /// Which PC-KEM this verifier's `pk` belongs to.
+    pub kem: PcKem,
 }
 
 /// §8.1.1.1 `GenVerifier`: derive `(v, pk, kem_blind)` with a fresh random `kem_blind`. Run
 /// by the client at registration (or by the host when it already knows the password).
 pub fn gen_verifier(
     profile: KsfProfile,
+    kem: PcKem,
     prs: &[u8],
     salt: &[u8],
     u: &[u8],
@@ -211,23 +310,24 @@ pub fn gen_verifier(
 ) -> Result<Verifier> {
     let mut kem_blind = [0u8; KEM_BLIND_LEN];
     crate::fill_secure(&mut kem_blind);
-    gen_verifier_with_blind(profile, prs, salt, u, s, &kem_blind)
+    gen_verifier_with_blind(profile, kem, prs, salt, u, s, &kem_blind)
 }
 
 /// Like [`gen_verifier`] with a caller-supplied `kem_blind` (production uses a fresh random
 /// one; the KAT supplies the vector's fixed value).
 pub fn gen_verifier_with_blind(
     profile: KsfProfile,
+    kem: PcKem,
     prs: &[u8],
     salt: &[u8],
     u: &[u8],
     s: &[u8],
     kem_blind: &[u8; KEM_BLIND_LEN],
 ) -> Result<Verifier> {
-    let (v, seed) = gen_verifier_material(profile, prs, salt, u, s)?;
-    let kem_seed = derive_kem_seed(&seed[..], kem_blind);
-    let (pk, _dk) = kem_derive_keypair(&kem_seed);
-    Ok(Verifier { v, pk, kem_blind: *kem_blind })
+    let (v, seed) = gen_verifier_material(profile, kem, prs, salt, u, s)?;
+    let kem_seed = derive_kem_seed(kem, &seed[..], kem_blind);
+    let pk = kem.derive_pk(&kem_seed);
+    Ok(Verifier { v, pk, kem_blind: *kem_blind, kem })
 }
 
 // ===================== §8.1.2  Password confirmation =====================
@@ -265,32 +365,26 @@ fn pc_derive(sk: &[u8], th_in: &[u8], enc_c: &[u8], k: &[u8]) -> PcDerived {
 /// one-time pad from `SK`, and build the confirmation challenge. `encaps_m = Some` fixes the
 /// ML-KEM encapsulation randomness (KAT); `None` samples fresh randomness.
 fn pc_challenge_impl(
+    kem: PcKem,
     sk: &[u8],
     th_in: &[u8],
     pk: &[u8],
     kem_blind: &[u8],
-    encaps_m: Option<&[u8; 32]>,
+    encaps_rand: Option<&[u8]>,
 ) -> Result<(PcServerState, Vec<u8>)> {
-    let encoded = Encoded::<KemEk>::try_from(pk)
-        .map_err(|_| CryptoError::Malformed("oquake+: verifier pk length"))?;
-    let ek = KemEk::from_bytes(&encoded);
-    let (ct, k) = match encaps_m {
-        Some(m) => ek
-            .encapsulate_deterministic(&(*m).into())
-            .map_err(|_| CryptoError::Malformed("oquake+: det encaps"))?,
-        None => ek
-            .encapsulate(&mut crate::rng::SecureRng::new())
-            .map_err(|_| CryptoError::Malformed("oquake+: encaps"))?,
-    };
-    let k = Zeroizing::new(*<&[u8; 32]>::try_from(k.as_slice()).expect("ss len"));
+    let (ct_bytes, k) = kem.encaps(pk, encaps_rand)?;
+    let nct = kem.nct();
+    if ct_bytes.len() != nct {
+        return Err(CryptoError::Malformed("oquake+: ct length"));
+    }
 
     // enc_c = XOR(ct ‖ kem_blind, Expand(SK, "OTP", Nct+32)).
-    let mut otp = Zeroizing::new([0u8; ENC_C_LEN]);
-    expand(sk, &dcat(&[b"OTP"]), &mut *otp);
-    let mut enc_c = vec![0u8; ENC_C_LEN];
-    let ct_bytes = ct.as_slice();
+    let enc_c_len = enc_c_len(kem);
+    let mut otp = Zeroizing::new(vec![0u8; enc_c_len]);
+    expand(sk, &dcat(&[b"OTP"]), &mut otp);
+    let mut enc_c = vec![0u8; enc_c_len];
     for (i, b) in enc_c.iter_mut().enumerate() {
-        let plain = if i < NCT { ct_bytes[i] } else { kem_blind[i - NCT] };
+        let plain = if i < nct { ct_bytes[i] } else { kem_blind[i - nct] };
         *b = plain ^ otp[i];
     }
 
@@ -309,30 +403,28 @@ fn pc_challenge_impl(
 /// (an [`CryptoError`]) on decapsulation failure or confirmation mismatch — this is the
 /// aPAKE's password check. Returns `(client_key, server_confirm msg3, th_out)`.
 fn pc_respond(
+    kem: PcKem,
     sk: &[u8],
     th_in: &[u8],
     seed: &[u8],
     challenge: &[u8],
 ) -> Result<SessionOutput> {
-    if challenge.len() != CHALLENGE_LEN {
+    let enc_c_len = enc_c_len(kem);
+    if challenge.len() != challenge_len(kem) {
         return Err(CryptoError::Malformed("oquake+: challenge length"));
     }
-    let (enc_c, client_confirm_target) = challenge.split_at(ENC_C_LEN);
+    let (enc_c, client_confirm_target) = challenge.split_at(enc_c_len);
 
-    let mut otp = Zeroizing::new([0u8; ENC_C_LEN]);
-    expand(sk, &dcat(&[b"OTP"]), &mut *otp);
-    let mut c_and_blind = Zeroizing::new([0u8; ENC_C_LEN]);
-    for i in 0..ENC_C_LEN {
+    let mut otp = Zeroizing::new(vec![0u8; enc_c_len]);
+    expand(sk, &dcat(&[b"OTP"]), &mut otp);
+    let mut c_and_blind = Zeroizing::new(vec![0u8; enc_c_len]);
+    for i in 0..enc_c_len {
         c_and_blind[i] = enc_c[i] ^ otp[i];
     }
-    let (ct_bytes, kem_blind) = c_and_blind.split_at(NCT);
+    let (ct_bytes, kem_blind) = c_and_blind.split_at(kem.nct());
 
-    let kem_seed = derive_kem_seed(seed, kem_blind);
-    let (_pk, dk) = kem_derive_keypair(&kem_seed);
-    let ct = Ciphertext::<MlKem1024>::try_from(ct_bytes)
-        .map_err(|_| CryptoError::Malformed("oquake+: recovered ct length"))?;
-    let k = dk.decapsulate(&ct).map_err(|_| CryptoError::DecryptionFailed)?;
-    let k = Zeroizing::new(*<&[u8; 32]>::try_from(k.as_slice()).expect("ss len"));
+    let kem_seed = derive_kem_seed(kem, seed, kem_blind);
+    let k = kem.decaps(&kem_seed, ct_bytes)?;
 
     let d = pc_derive(sk, th_in, enc_c, &k[..]);
 
@@ -348,7 +440,8 @@ fn pc_respond(
 /// Client state between [`init`] and [`finish`].
 pub struct PlusClient {
     tempo: TempoClient,
-    seed: Zeroizing<[u8; KEM_NSEED]>,
+    seed: Zeroizing<Vec<u8>>,
+    kem: PcKem,
 }
 
 /// Server state between [`respond`] and [`verify`]. Holds the withheld `server_key`.
@@ -361,6 +454,7 @@ pub struct PlusServer {
 /// non-empty only when OQUAKE+ is itself composed, e.g. CPaceOQUAKE+). Returns `(state, msg1)`.
 pub fn init(
     profile: KsfProfile,
+    kem: PcKem,
     prs: &[u8],
     salt: &[u8],
     u: &[u8],
@@ -368,8 +462,8 @@ pub fn init(
     public_context: &[u8],
     secret_context: &[u8],
 ) -> Result<(PlusClient, Vec<u8>)> {
-    let (v, seed) = gen_verifier_material(profile, prs, salt, u, s)?;
-    init_with_material(&v[..], &seed, public_context, secret_context)
+    let (v, seed) = gen_verifier_material(profile, kem, prs, salt, u, s)?;
+    init_with_material(kem, &v[..], &seed, public_context, secret_context)
 }
 
 /// Like [`init`] but with a PRE-DERIVED verifier material `(v, seed)` (from
@@ -378,8 +472,9 @@ pub fn init(
 /// runs over `v`, not the raw PRS, on both peers). Feeding the raw password to one stage and
 /// `v` to the other would make the peers disagree.
 pub fn init_with_material(
+    kem: PcKem,
     v: &[u8],
-    seed: &[u8; KEM_NSEED],
+    seed: &[u8],
     public_context: &[u8],
     secret_context: &[u8],
 ) -> Result<(PlusClient, Vec<u8>)> {
@@ -389,7 +484,7 @@ pub fn init_with_material(
         public_context,
         secret_context,
     )?;
-    Ok((PlusClient { tempo, seed: Zeroizing::new(*seed) }, msg1))
+    Ok((PlusClient { tempo, seed: Zeroizing::new(seed.to_vec()), kem }, msg1))
 }
 
 /// §8.2.2 `OQUAKE+.Respond`: run `OQUAKE.Respond(v, …)`, then `PC.Challenge` with the stored
@@ -409,7 +504,7 @@ fn respond_impl(
     public_context: &[u8],
     secret_context: &[u8],
     msg1: &[u8],
-    pc_encaps_m: Option<&[u8; 32]>,
+    pc_encaps_rand: Option<&[u8]>,
 ) -> Result<(PlusServer, Vec<u8>)> {
     let (server, oquake_resp) = oquake_tempo::respond_ctx_dst(
         &DST_OQUAKEPLUS_MLKEM1024,
@@ -419,11 +514,12 @@ fn respond_impl(
         msg1,
     )?;
     let (state, challenge) = pc_challenge_impl(
+        verifier.kem,
         &server.key[..],
         &server.th,
         &verifier.pk,
         &verifier.kem_blind,
-        pc_encaps_m,
+        pc_encaps_rand,
     )?;
     let mut msg2 = oquake_resp;
     msg2.extend_from_slice(&challenge);
@@ -433,12 +529,12 @@ fn respond_impl(
 /// §8.2.3 `OQUAKE+.Finish`: finish OQUAKE to recover `(SK, th)`, then `PC.Respond` to the
 /// challenge. Returns `(client_key, msg3, th)`; fails CLOSED on a wrong password.
 pub fn finish(client: &PlusClient, msg2: &[u8]) -> Result<SessionOutput> {
-    if msg2.len() != MSG2_LEN {
+    if msg2.len() != msg2_len(client.kem) {
         return Err(CryptoError::Malformed("oquake+: bad msg2 length"));
     }
     let (oquake_resp, challenge) = msg2.split_at(oquake_tempo::MSG2_LEN);
     let (sk, th_oquake) = oquake_tempo::finish_th(&client.tempo, oquake_resp)?;
-    pc_respond(&sk[..], &th_oquake, &client.seed[..], challenge)
+    pc_respond(client.kem, &sk[..], &th_oquake, &client.seed[..], challenge)
 }
 
 /// §8.2.4 `OQUAKE+.Verify`: check the client's `msg3` (`server_confirm`) in constant time and
@@ -467,19 +563,22 @@ mod tests {
     /// peers agree on the key and transcript hash, for both KSF profiles.
     #[test]
     fn oquakeplus_end_to_end() {
-        for profile in [KsfProfile::Draft, KsfProfile::Talkrypt] {
-            let (prs, salt, u, s) = (b"hunter2".as_ref(), &[7u8; 32], b"client".as_ref(), b"server".as_ref());
-            let pc = b"\x00\x04sid!\x00\x00";
-            // Registration (client → host, over a secure channel).
-            let verifier = gen_verifier(profile, prs, salt, u, s).unwrap();
-            // Session.
-            let (client, msg1) = init(profile, prs, salt, u, s, pc, b"").unwrap();
-            let (server, msg2) = respond(&verifier, pc, b"", &msg1).unwrap();
-            let (ck, msg3, th_c) = finish(&client, &msg2).unwrap();
-            let (sk, th_s) = verify(&server, &msg3).unwrap();
-            assert_eq!(*ck, *sk, "{profile:?}: client/server keys must agree");
-            assert_eq!(th_c, th_s, "{profile:?}: transcript hashes must agree");
-            assert_ne!(*ck, [0u8; NKEY]);
+        for kem in [PcKem::MlKem1024, PcKem::XWing] {
+            for profile in [KsfProfile::Draft, KsfProfile::Talkrypt] {
+                let (prs, salt, u, s) =
+                    (b"hunter2".as_ref(), &[7u8; 32], b"client".as_ref(), b"server".as_ref());
+                let pc = b"\x00\x04sid!\x00\x00";
+                // Registration (client → host, over a secure channel).
+                let verifier = gen_verifier(profile, kem, prs, salt, u, s).unwrap();
+                // Session.
+                let (client, msg1) = init(profile, kem, prs, salt, u, s, pc, b"").unwrap();
+                let (server, msg2) = respond(&verifier, pc, b"", &msg1).unwrap();
+                let (ck, msg3, th_c) = finish(&client, &msg2).unwrap();
+                let (sk, th_s) = verify(&server, &msg3).unwrap();
+                assert_eq!(*ck, *sk, "{kem:?}/{profile:?}: client/server keys must agree");
+                assert_eq!(th_c, th_s, "{kem:?}/{profile:?}: transcript hashes must agree");
+                assert_ne!(*ck, [0u8; NKEY]);
+            }
         }
     }
 
@@ -489,8 +588,8 @@ mod tests {
     fn wrong_password_fails_closed() {
         let (salt, u, s) = (&[7u8; 32], b"client".as_ref(), b"server".as_ref());
         let pc = b"\x00\x04sid!\x00\x00";
-        let verifier = gen_verifier(KsfProfile::Draft, b"right-password", salt, u, s).unwrap();
-        let (client, msg1) = init(KsfProfile::Draft, b"WRONG-password", salt, u, s, pc, b"").unwrap();
+        let verifier = gen_verifier(KsfProfile::Draft, PcKem::MlKem1024, b"right-password", salt, u, s).unwrap();
+        let (client, msg1) = init(KsfProfile::Draft, PcKem::MlKem1024, b"WRONG-password", salt, u, s, pc, b"").unwrap();
         let (_server, msg2) = respond(&verifier, pc, b"", &msg1).unwrap();
         assert!(finish(&client, &msg2).is_err(), "wrong password must fail closed");
     }
@@ -500,8 +599,8 @@ mod tests {
     fn verify_rejects_bad_confirm() {
         let (prs, salt, u, s) = (b"pw".as_ref(), &[1u8; 32], b"c".as_ref(), b"s".as_ref());
         let pc = b"\x00\x02cx\x00\x00";
-        let verifier = gen_verifier(KsfProfile::Draft, prs, salt, u, s).unwrap();
-        let (_client, msg1) = init(KsfProfile::Draft, prs, salt, u, s, pc, b"").unwrap();
+        let verifier = gen_verifier(KsfProfile::Draft, PcKem::MlKem1024, prs, salt, u, s).unwrap();
+        let (_client, msg1) = init(KsfProfile::Draft, PcKem::MlKem1024, prs, salt, u, s, pc, b"").unwrap();
         let (server, _msg2) = respond(&verifier, pc, b"", &msg1).unwrap();
         assert!(verify(&server, &[0u8; MSG3_LEN]).is_err(), "bad msg3 must be rejected");
     }
@@ -528,15 +627,22 @@ mod tests {
         let get = |k: &str| d.get(k).unwrap().as_slice();
 
         // ---- Registration (§8.1.1): v, seed, pk ----
-        let (v, seed) =
-            gen_verifier_material(KsfProfile::Draft, get("PRS"), get("salt"), get("U"), get("S"))
-                .unwrap();
+        let (v, seed) = gen_verifier_material(
+            KsfProfile::Draft,
+            PcKem::MlKem1024,
+            get("PRS"),
+            get("salt"),
+            get("U"),
+            get("S"),
+        )
+        .unwrap();
         assert_eq!(&v[..], get("v"), "E.3 v mismatch");
         assert_eq!(&seed[..], get("seed"), "E.3 seed mismatch");
 
         let kem_blind: [u8; 32] = get("kem_blind").try_into().unwrap();
         let verifier = gen_verifier_with_blind(
             KsfProfile::Draft,
+            PcKem::MlKem1024,
             get("PRS"),
             get("salt"),
             get("U"),
@@ -563,7 +669,7 @@ mod tests {
             get("oquake_r"),
         );
         assert_eq!(msg1, get("msg1"), "E.3 msg1 mismatch");
-        let client = PlusClient { tempo, seed };
+        let client = PlusClient { tempo, seed, kem: PcKem::MlKem1024 };
 
         // ---- msg2 (OQUAKE+.Respond = OQUAKE.Respond ‖ PC.Challenge) ----
         let encaps_m: [u8; 32] = get("encaps_m").try_into().unwrap();
@@ -582,11 +688,12 @@ mod tests {
 
         let pc_encaps_m: [u8; 32] = get("kem_encaps_m").try_into().unwrap();
         let (pc_state, challenge) = pc_challenge_impl(
+            PcKem::MlKem1024,
             &server.key[..],
             &server.th,
             &verifier.pk,
             &verifier.kem_blind,
-            Some(&pc_encaps_m),
+            Some(&pc_encaps_m[..]),
         )
         .unwrap();
         let mut msg2 = oquake_resp;
