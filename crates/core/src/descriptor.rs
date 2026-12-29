@@ -105,6 +105,7 @@ impl PasswordMode {
                 | PasswordMode::Oquake
                 | PasswordMode::OquakePlusStd
                 | PasswordMode::CpaceOquake
+                | PasswordMode::CpaceOquakePlus
         )
     }
 
@@ -816,19 +817,10 @@ mod tests {
         }
         assert!(OquakePlusStd.is_augmented() && CpaceOquakePlus.is_augmented());
         assert!(!Oquake.is_augmented() && !CpaceOquake.is_augmented() && !OquakePlus.is_augmented());
-        // Wired modes report runtime support; the rest are plan 0009 pending (fail-closed).
-        assert!(
-            Argon2Fold.runtime_supported()
-                && OquakePlus.runtime_supported()
-                && Oquake.runtime_supported()
-                && OquakePlusStd.runtime_supported()
-                && CpaceOquake.runtime_supported()
-        );
-        assert!(
-            !CpaceOquakePlus.runtime_supported(),
-            "{} must be unwired until implemented",
-            CpaceOquakePlus.label()
-        );
+        // Plan 0009 A–F complete: every PasswordMode is now a wired, runtime-supported option.
+        for m in [Argon2Fold, OquakePlus, Oquake, OquakePlusStd, CpaceOquake, CpaceOquakePlus] {
+            assert!(m.runtime_supported(), "{} must be runtime-supported", m.label());
+        }
         // derive_root (same descriptor / same invite token throughout — `sample()` picks a
         // fresh random token each call, so the baseline is derived from `d` itself):
         // Argon2Fold WITH a password FOLDS (differs from the no-password base); every PAKE

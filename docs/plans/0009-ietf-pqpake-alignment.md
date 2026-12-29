@@ -1,10 +1,11 @@
 # Plan 0009 — IETF PQ-PAKE alignment (draft-vos-cfrg-pqpake)
 
-Status: **increments A–E implemented** (A–D merged #166–#175; E1 PR #177, E2/E3 stacked).
-Live selectable modes: `Argon2Fold`, `OquakePlus`, `Oquake`, `CpaceOquake`, and now
-`OquakePlusStd` (augmented aPAKE). Remaining: **F** — `CpaceOquakePlus` (hybrid augmented) +
-formal. Experimental track, feature `pq-pake`, off by default. Follows plan 0008 and the
-formal work in `docs/formal/oquake-uc-proof.md`. NOT certified / accredited / audited.
+Status: **COMPLETE — increments A–F implemented** (A–D merged #166–#175; E merged #177/#181/
+#182; F this PR). All six `PasswordMode`s are live, selectable, runtime-supported options:
+`Argon2Fold`, `OquakePlus`, `Oquake`, `CpaceOquake`, `OquakePlusStd` (augmented aPAKE), and
+`CpaceOquakePlus` (hybrid augmented aPAKE). Experimental track, feature `pq-pake`, off by
+default. Follows plan 0008 and the formal work in `docs/formal/oquake-uc-proof.md`. NOT
+certified / accredited / audited.
 
 ## Why this exists
 
@@ -204,6 +205,41 @@ as an **optional layer** like the other custody backends. Built in three stages:
   **OquakePlusStd is now a live selectable mode.** (A full invite-format carry of `salt`/ids
   for cross-implementation registration is a later polish; the deterministic-salt mapping is
   self-consistent talkrypt-to-talkrypt.)
+
+## Increment F — CpaceOquakePlus (hybrid augmented), DONE (draft §8.3)
+
+`CpaceOQUAKE+ = CPace ∘ OQUAKE+` — the augmented counterpart of CpaceOquake, built by applying
+the §8.1 aPAKE transform to the CpaceOquake combiner (equivalently: swap the combiner's PQ
+stage-2 from plain Tempo-OQUAKE to the full OQUAKE+). The host stores a verifier; the client
+proves password knowledge through the stage-2 confirmation; CPace adds the classical hybrid
+half.
+
+- **Crypto (`crates/crypto/src/cpace_oquake_plus.rs`).** CPace over Ristretto255 is stage 1;
+  `oquake_plus` (OQUAKE+) is stage 2 with `public_context = th1`, `secret_context = key1` (§7
+  chaining); the final key binds `key2 ‖ th2 ‖ key1`. 5-message flow (CPace `Ya`/`Yb` + OQUAKE+
+  `msg1`/`msg2`/`msg3`). The client derives the verifier material once and keys BOTH the CPace
+  stage and the inner OQUAKE+ over `v` (via the new `oquake_plus::init_with_material` seam), so
+  client and host agree (draft §8.3 runs CPaceOQUAKE over `v`, not the raw PRS). Tests:
+  agreement (both CPace profiles), wrong-password fail-closed, combiner-subderivation lock.
+- **Profile honesty.** Sub-protocols are draft-conformant (CPace byte-exact to the IRTF
+  Ristretto255 KATs; inner OQUAKE+ byte-exact to draft App. E.3). The COMBINED final-key KDF is
+  a talkrypt profile, and the confirmation KEM is **ML-KEM-1024** (pure PQ), NOT the draft's
+  hybrid **X-Wing** — so the combined output is not byte-identical to draft App. E.5. The hybrid
+  password hiding comes from the CPace stage; an X-Wing `Draft` PC-KEM profile is possible
+  future work. (Same talkrypt-profile stance the plain CpaceOquake took.)
+- **Engine wiring.** `CpaceOquakePlus` is now `runtime_supported`; `run_cpaceoquakeplus_prephase`
+  drives the 5-message flow and `mix_cpaceoquakeplus_root` folds the key into `root0`. Host
+  recomputes the verifier from a held password OR serves an injected sealed verifier (E2) with
+  NO password; missing credentials FAIL CLOSED. e2e: symmetric host-recomputes + true-aPAKE
+  host-verifier-no-password, with wrong-password fail-closed.
+- **Fuzzing.** The combiner introduces NO new byte decoder — it composes `cpace::decode`
+  (fuzzed by `cpace_decode`) and `oquake_plus` `respond`/`finish`/`verify` (fuzzed by
+  `oquakeplus_decode`); those targets cover its attacker-reachable parsing.
+- The default-build fail-closed gate test (`unwired_pake_mode_is_refused_fail_closed`) is now
+  gated to the no-`pq-pake` build (under `pq-pake` every PAKE mode is wired).
+
+**Plan 0009 is complete: all four draft PAKEs (OQUAKE, OQUAKE+, CPaceOQUAKE, CPaceOQUAKE+) are
+live selectable modes, plus the original EKE `OquakePlus`.**
 
 ## Non-goals / guardrails
 
