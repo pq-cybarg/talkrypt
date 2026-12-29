@@ -6399,6 +6399,40 @@ mod tests {
         }
     }
 
+    /// Plan 0009 H: an `OquakePlusStd` channel whose invite carries an EXPLICIT random salt
+    /// (draft §8.1.1.2) completes end-to-end — both peers read the carried salt from the shared
+    /// descriptor, so the verifier derivation agrees. A wrong password still fails closed.
+    #[cfg(feature = "pq-pake")]
+    #[tokio::test]
+    async fn oquakeplus_explicit_invite_salt_end_to_end() {
+        use crate::descriptor::{ChannelPassword, PasswordMode};
+        let fabric = LoopbackFabric::new();
+        let salt = [0xABu8; 32]; // an explicit (here fixed) registration salt carried in-invite
+        let desc = ChatDescriptor::new(
+            TopologyKind::P2P,
+            Persistence::Ephemeral,
+            DEFAULT_SUITE_ID,
+            vec![],
+            "#oqp-salt",
+        )
+        .with_password(Some(ChannelPassword::new("shared-oob-password")))
+        .with_password_mode(PasswordMode::OquakePlusStd)
+        .with_oquakeplus_salt(Some(salt));
+        assert_eq!(desc.oquakeplus_salt(), salt, "the engine must use the carried salt");
+
+        let (host, mut host_rx) = core_on(&fabric, "host", &desc);
+        host.host().await.unwrap();
+        let (joiner, _jr) = core_on(&fabric, "joiner", &desc);
+        joiner.connect("host").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        joiner.send("hi-explicit-salt").await.unwrap();
+        assert_eq!(next_message(&mut host_rx).await.0, "hi-explicit-salt");
+
+        let wrong = desc.clone().with_password(Some(ChannelPassword::new("nope")));
+        let (bad, _br) = core_on(&fabric, "joiner2", &wrong);
+        assert!(bad.connect("host").await.is_err(), "wrong password must fail closed");
+    }
+
     /// Plan 0009 E3-wire: two engines sharing an `OquakePlusStd` (augmented aPAKE) password
     /// channel complete the 3-message OQUAKE+ pre-phase + identity handshake end-to-end and
     /// exchange a message; a joiner with the WRONG password fails closed (the password

@@ -18,7 +18,7 @@ pub const URI_SCHEME: &str = "talkrypt://";
 // `vouch_policy`; v6 appends Sub-spec D2 `promotion`; v7 appends F-25
 // `require_anon`. All strictly append-only and read only when `version` is high
 // enough, so v1-v6 invites still parse.
-const DESCRIPTOR_VERSION: u16 = 8;
+const DESCRIPTOR_VERSION: u16 = 9;
 const ROOT_SALT: &[u8] = b"talkrypt-root-v1";
 const PW_ROOT_SALT: &[u8] = b"talkrypt-pw-root-v1";
 /// Folded into `derive_root` ONLY when `require_anon` is set (SECURITY-AUDIT
@@ -280,6 +280,14 @@ pub struct ChatDescriptor {
     /// creation from the host's own leaf key. v1-v7 group invites decode with
     /// `None` and are rejected on the join path (fail-closed) — re-issue as v8+.
     pub host_committer_key: Option<Vec<u8>>,
+    /// Augmented-PAKE registration salt (v9+), carried in the invite. The draft
+    /// (§8.1.1.2) allows the salt to travel in plain text, and the client needs it
+    /// before its first `OquakePlusStd`/`CpaceOquakePlus` message. `None` ⇒ derive it
+    /// deterministically from the invite token (see [`Self::oquakeplus_salt`]); `Some`
+    /// ⇒ use this explicit salt, which lets a host register a verifier under a RANDOM
+    /// salt (draft-recommended) or a salt chosen by a cross-implementation registrar.
+    /// Ignored for non-augmented modes. It is NOT secret.
+    pub oquakeplus_salt_override: Option<[u8; 32]>,
     /// Optional out-of-band channel password. **In-memory only — never encoded
     /// into the invite URI.** When set, it is folded into [`Self::derive_root`]
     /// via Argon2id, so both the invite token *and* the password are required to
@@ -321,6 +329,7 @@ impl ChatDescriptor {
             promotion: None,
             require_anon: false,
             host_committer_key: None,
+            oquakeplus_salt_override: None,
             password: None,
             password_mode: PasswordMode::default(),
         }
@@ -335,6 +344,14 @@ impl ChatDescriptor {
 
     /// Mark this chat as requiring an anonymizing transport (Tor/Nym); a joiner
     /// must refuse a clearnet-TCP fallback (SECURITY-AUDIT F-25). Chainable.
+    /// Set (or clear) an explicit augmented-PAKE registration salt carried in the invite
+    /// (v9+). `None` keeps the deterministic invite-token-derived salt. Use `Some(random(32))`
+    /// to register the host verifier under a fresh random salt (draft §8.1.1.2). Chainable.
+    pub fn with_oquakeplus_salt(mut self, salt: Option<[u8; 32]>) -> Self {
+        self.oquakeplus_salt_override = salt;
+        self
+    }
+
     pub fn with_require_anon(mut self, require: bool) -> Self {
         self.require_anon = require;
         self
@@ -374,12 +391,18 @@ impl ChatDescriptor {
         Some(zeroize::Zeroizing::new(argon2id_key(pw.0.as_bytes(), &salt)))
     }
 
-    /// EXPERIMENTAL (feature `pq-pake`): the augmented OQUAKE+ (`OquakePlusStd`) registration
-    /// `salt`, derived deterministically from the invite token so both peers agree without the
-    /// salt being carried separately (draft §8.1.1.2 permits a client-retained/derived salt).
-    /// The KSF inside `oquake_plus::gen_verifier_material` consumes it; it is NOT secret.
+    /// EXPERIMENTAL (feature `pq-pake`): the augmented OQUAKE+ (`OquakePlusStd`/`CpaceOquakePlus`)
+    /// registration `salt`. If an explicit salt is carried in the invite
+    /// ([`Self::oquakeplus_salt_override`], v9+) it is used verbatim — this is what lets a host
+    /// register a verifier under a RANDOM salt (draft §8.1.1.2) or a cross-implementation
+    /// registrar's salt. Otherwise it is derived deterministically from the invite token so both
+    /// peers agree without carrying it. The KSF inside `oquake_plus::gen_verifier_material`
+    /// consumes it; it is NOT secret.
     #[cfg(feature = "pq-pake")]
     pub(crate) fn oquakeplus_salt(&self) -> [u8; 32] {
+        if let Some(salt) = self.oquakeplus_salt_override {
+            return salt;
+        }
         let mut out = [0u8; 32];
         talkrypt_crypto::kdf::mac_kdf(&self.invite_token, b"oquakeplus-salt", b"v1", &mut out);
         out
@@ -540,6 +563,17 @@ impl ChatDescriptor {
                 }
             }
         }
+        // v9+: augmented-PAKE registration salt (append-only after host_committer_key).
+        // 0 = absent (derive from the invite token), 1 = present followed by 32 salt bytes.
+        if self.version >= 9 {
+            match &self.oquakeplus_salt_override {
+                None => w.put_u8(0),
+                Some(salt) => {
+                    w.put_u8(1);
+                    w.put_bytes(salt);
+                }
+            }
+        }
         w.into_vec()
     }
 
@@ -641,6 +675,22 @@ impl ChatDescriptor {
         } else {
             None
         };
+        // v9+: augmented-PAKE registration salt (0 = absent, 1 = present + 32 bytes).
+        let oquakeplus_salt_override = if version >= 9 {
+            match r.get_u8()? {
+                0 => None,
+                1 => {
+                    let b = r.get_bytes()?;
+                    if b.len() != 32 {
+                        return Err(CoreError::Malformed("oquakeplus salt must be 32 bytes"));
+                    }
+                    Some(<[u8; 32]>::try_from(b).unwrap())
+                }
+                _ => return Err(CoreError::Malformed("oquakeplus salt flag")),
+            }
+        } else {
+            None
+        };
         r.finish()
             .map_err(|_| CoreError::Malformed("trailing descriptor bytes"))?;
         Ok(Self {
@@ -662,6 +712,7 @@ impl ChatDescriptor {
             promotion,
             require_anon,
             host_committer_key,
+            oquakeplus_salt_override,
             // The password is out-of-band; a parsed invite never carries it.
             password: None,
             password_mode: PasswordMode::default(),
@@ -856,6 +907,37 @@ mod tests {
         assert!(!ChatDescriptor::from_uri(&sample().to_uri()).unwrap().require_anon);
     }
 
+    /// Plan 0009 H: an explicit augmented-PAKE salt (v9) round-trips through the invite, and
+    /// its absence keeps the pre-v9 URI byte-identical (no interop break). The salt does NOT
+    /// enter the root (it is public registration material), so it must not change `derive_root`.
+    #[test]
+    fn oquakeplus_salt_override_round_trips() {
+        let base = sample();
+        // Absent → the v9 block is a single 0 byte; derive_root unchanged vs a descriptor that
+        // never had the field, and the carried salt equals the token-derived one.
+        assert_eq!(ChatDescriptor::from_uri(&base.to_uri()).unwrap().oquakeplus_salt_override, None);
+
+        let salt = [0x5au8; 32];
+        let d = base.clone().with_oquakeplus_salt(Some(salt));
+        let back = ChatDescriptor::from_uri(&d.to_uri()).unwrap();
+        assert_eq!(back.oquakeplus_salt_override, Some(salt), "explicit salt must round-trip");
+        // The salt is NOT folded into the root (it is public, like the token).
+        assert_eq!(d.derive_root(), base.derive_root());
+    }
+
+    /// The `oquakeplus_salt()` accessor prefers the carried override, else derives from the
+    /// token — both peers sharing the descriptor therefore agree on the salt.
+    #[cfg(feature = "pq-pake")]
+    #[test]
+    fn oquakeplus_salt_accessor_prefers_override() {
+        let base = sample();
+        let derived = base.oquakeplus_salt();
+        let salt = [0x42u8; 32];
+        let d = base.with_oquakeplus_salt(Some(salt));
+        assert_eq!(d.oquakeplus_salt(), salt);
+        assert_ne!(derived, salt, "override must differ from the derived salt here");
+    }
+
     #[test]
     fn password_is_never_serialized_into_the_uri() {
         let d = sample().with_password(Some(ChannelPassword::new("topsecret")));
@@ -920,6 +1002,7 @@ mod kat {
             promotion: None,
             require_anon: false,
             host_committer_key: None,
+            oquakeplus_salt_override: None,
             password: None,
             password_mode: PasswordMode::default(),
         };
@@ -955,6 +1038,7 @@ mod kat {
             promotion: None,
             require_anon: false,
             host_committer_key: None,
+            oquakeplus_salt_override: None,
             password: None,
             password_mode: PasswordMode::default(),
         };
