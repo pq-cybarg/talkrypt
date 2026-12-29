@@ -1,7 +1,7 @@
 # Plan 0009 — IETF PQ-PAKE alignment (draft-vos-cfrg-pqpake)
 
-Status: **COMPLETE (A–G)**. A–D merged #166–#175; E merged #177/#181/#182; F merged #183;
-G (X-Wing hybrid PC-KEM) this PR. All six `PasswordMode`s are live, selectable, runtime-
+Status: **COMPLETE (A–H)**. A–D merged #166–#175; E merged #177/#181/#182; F merged #183;
+G (X-Wing hybrid PC-KEM) + H (invite-carried aPAKE salt) stacked PRs. All six `PasswordMode`s are live, selectable, runtime-
 supported options: `Argon2Fold`, `OquakePlus`, `Oquake`, `CpaceOquake`, `OquakePlusStd`
 (augmented aPAKE, ML-KEM-1024 confirmation), and `CpaceOquakePlus` (hybrid augmented aPAKE,
 **X-Wing** hybrid confirmation). Experimental track, feature `pq-pake`, off by default.
@@ -272,6 +272,28 @@ hidden against both a classical and a quantum attacker.
   Full byte-interop with draft Appendix **E.5** (the combined CPaceOQUAKE+ vector) additionally
   requires CPace-**X25519**+SHA-512 (we use Ristretto255), the draft's exact combiner KDF, and
   the §C.5 message encodings — out of scope here; the combined output stays a talkrypt profile.
+
+## Increment H — invite-format salt carry for aPAKE registration (draft §8.1.1.2), DONE
+
+The augmented modes need the registration `salt` before the client's first message. Until now
+it was derived deterministically from the invite token; H lets a host carry an EXPLICIT salt in
+the invite so a verifier can be registered under a random (draft-recommended) or
+cross-implementation-chosen salt.
+
+- **Descriptor v9.** New optional field `oquakeplus_salt_override: Option<[u8; 32]>`, carried
+  in the invite (append-only wire bump v8→v9: `0` = absent, `1` = present + 32 bytes; the salt
+  is public per §8.1.1.2). Builder `with_oquakeplus_salt`. `descriptor::oquakeplus_salt()` now
+  returns the carried override when present, else the token-derived salt — so the engine
+  (which already calls that accessor) needs no change. The salt is NOT folded into `root0`
+  (it is public registration material), so `derive_root` is unchanged and a v8↔v9 difference
+  with no override is byte-identical.
+- **Tests.** Descriptor v9 salt round-trips through the invite + the accessor prefers the
+  override + `derive_root` unaffected; the pre-v9 URI KAT still passes; an engine
+  `OquakePlusStd` e2e with an explicit carried salt completes (both peers read it from the
+  shared descriptor) with wrong-password still fail-closed.
+- **Scope.** Carries the salt; the client/server identifiers `U`/`S` remain the fixed protocol
+  constants (`OQP_U`/`OQP_S`) — carrying those too (for a registrar that chose different ids)
+  is a trivial further v-bump if a concrete interop need arises.
 
 ## Non-goals / guardrails
 
