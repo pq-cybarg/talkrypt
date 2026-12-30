@@ -2085,11 +2085,6 @@ name = "curve25519-elligator2"
 version = "0.1.0-alpha.2"
 dependencies = [
  "cfg-if",
- "digest 0.10.7",
- "hex",
- "rand 0.8.8",
- "rand_core 0.6.4",
- "sha2 0.10.9",
  "subtle",
  "zeroize",
 ]
