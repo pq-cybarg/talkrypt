@@ -24,28 +24,54 @@
 
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
+use curve25519_elligator2::MontgomeryPoint;
 use zeroize::Zeroizing;
 
 use crate::error::{CryptoError, Result};
 
-/// Compressed Ristretto point length (the on-wire `Y`).
+/// Point length on the wire (the `Y`): compressed Ristretto OR an X25519 u-coordinate — both 32.
 pub const Y_LEN: usize = 32;
 /// Intersession-key output length.
 pub const ISK_LEN: usize = 32;
 
-const DSI_GEN: &[u8] = b"CPaceRistretto255";
-// The ISK label is the group DSI with the "_ISK" suffix (draft §7.2:
-// `G.DSI || b"_ISK"`), i.e. "CPaceRistretto255_ISK".
-const DSI_ISK: &[u8] = b"CPaceRistretto255_ISK";
 /// SHA-512 input block size, used by the generator-string zero-padding rule.
 const S_IN_BYTES: usize = 128;
 
-/// Hash profile: which hash the construction uses (the group is Ristretto255 either way).
+/// The CPace group (draft §7). Both are CLASSICAL / non-PQ — the PQ security of the hybrid
+/// modes rests entirely on the ML-KEM/OQUAKE half; the CPace group is defense-in-depth.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    /// Ristretto255 (`CPACE-RISTRETTO255-*`) — CPace's spec-recommended primary suite; vetted
+    /// hash-to-group via `curve25519-dalek`'s `from_uniform_bytes`.
+    Ristretto255,
+    /// X25519 (`CPACE-X25519-*`, draft §9.5.1 for CPaceOQUAKE+) — Elligator2-to-Montgomery
+    /// generator via the vendored `curve25519-elligator2`.
+    X25519,
+}
+
+impl Group {
+    /// `G.DSI` — the group's domain-separation identifier (draft §7.2).
+    fn dsi_gen(self) -> &'static [u8] {
+        match self {
+            Group::Ristretto255 => b"CPaceRistretto255",
+            Group::X25519 => b"CPace255",
+        }
+    }
+    /// `G.DSI || "_ISK"` — the ISK label (draft §7.2).
+    fn dsi_isk(self) -> &'static [u8] {
+        match self {
+            Group::Ristretto255 => b"CPaceRistretto255_ISK",
+            Group::X25519 => b"CPace255_ISK",
+        }
+    }
+}
+
+/// Hash profile: which hash the construction uses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Profile {
     /// Project hash seam (KMAC256 / HKDF-SHA384). CNSA-set; not draft-wire-compatible.
     Talkrypt,
-    /// SHA-512 — the exact `CPACE-RISTRETTO255-SHA512` suite (draft KAT / interop).
+    /// SHA-512 — the exact `CPACE-<group>-SHA512` suite (draft KAT / interop).
     Draft,
 }
 
@@ -90,13 +116,22 @@ fn prepend_len_size(data_len: usize) -> usize {
 
 /// `generator_string = lv_cat(DSI, PRS, zero_bytes(len_zpad), CI, sid)` with
 /// `len_zpad = max(0, s_in_bytes - len(prepend_len(PRS)) - len(prepend_len(DSI)) - 1)`.
-fn generator_string(prs: &[u8], ci: &[u8], sid: &[u8]) -> Vec<u8> {
+fn generator_string(dsi: &[u8], prs: &[u8], ci: &[u8], sid: &[u8]) -> Vec<u8> {
     let len_zpad = S_IN_BYTES
         .saturating_sub(prepend_len_size(prs.len()))
-        .saturating_sub(prepend_len_size(DSI_GEN.len()))
+        .saturating_sub(prepend_len_size(dsi.len()))
         .saturating_sub(1);
     let zpad = vec![0u8; len_zpad];
-    lv_cat(&[DSI_GEN, prs, &zpad, ci, sid])
+    lv_cat(&[dsi, prs, &zpad, ci, sid])
+}
+
+/// `decodeUCoordinate(bytes, 255)` (RFC 7748): clear the top bit of the 32-byte little-endian
+/// u-coordinate before the Elligator2 map (CPace X25519 generator, draft §7.2).
+fn decode_u_255(hash: &[u8]) -> [u8; 32] {
+    let mut u = [0u8; 32];
+    u.copy_from_slice(&hash[..32]);
+    u[31] &= 0x7f;
+    u
 }
 
 /// `o_cat(a, b)` — unordered concat: prefix `"oc"`, then the lexicographically LARGER
@@ -132,7 +167,7 @@ fn hash64(profile: Profile, input: &[u8]) -> [u8; 64] {
 
 /// Decode a 32-byte compressed Ristretto point (attacker-reachable; typed error, never
 /// panics). Rejects the identity point (a degenerate contribution).
-fn decode_point(bytes: &[u8]) -> Result<RistrettoPoint> {
+fn decode_ristretto(bytes: &[u8]) -> Result<RistrettoPoint> {
     if bytes.len() != Y_LEN {
         return Err(CryptoError::Malformed("cpace point length"));
     }
@@ -148,12 +183,21 @@ fn decode_point(bytes: &[u8]) -> Result<RistrettoPoint> {
     Ok(pt)
 }
 
-/// One party's in-progress CPace state (its secret scalar and sent `Y`).
+/// A party's CPace secret: the group-specific scalar form.
+enum Secret {
+    /// Ristretto255: a reduced scalar.
+    Ristretto(Zeroizing<Scalar>),
+    /// X25519: a 32-byte scalar consumed CLAMPED by the X25519 ladder (RFC 7748).
+    X25519(Zeroizing<[u8; 32]>),
+}
+
+/// One party's in-progress CPace state (its secret and sent `Y`).
 pub struct CpaceState {
     profile: Profile,
+    group: Group,
     sid: Vec<u8>,
     ad: Vec<u8>,
-    y_scalar: Zeroizing<Scalar>,
+    secret: Secret,
     our_y: [u8; Y_LEN],
 }
 
@@ -170,24 +214,41 @@ impl CpaceState {
 /// tests a fixed value pins the KAT.
 pub fn start_with_scalar_bytes(
     profile: Profile,
+    group: Group,
     prk: &[u8],
     ci: &[u8],
     sid: &[u8],
     ad: &[u8],
     scalar_wide: &[u8; 64],
 ) -> CpaceState {
-    let g = RistrettoPoint::from_uniform_bytes(&hash64(profile, &generator_string(prk, ci, sid)));
-    let y = Zeroizing::new(Scalar::from_bytes_mod_order_wide(scalar_wide));
-    let our_y = (g * *y).compress().to_bytes();
-    CpaceState { profile, sid: sid.to_vec(), ad: ad.to_vec(), y_scalar: y, our_y }
+    let gen_hash = hash64(profile, &generator_string(group.dsi_gen(), prk, ci, sid));
+    let (secret, our_y) = match group {
+        Group::Ristretto255 => {
+            let g = RistrettoPoint::from_uniform_bytes(&gen_hash);
+            let y = Zeroizing::new(Scalar::from_bytes_mod_order_wide(scalar_wide));
+            let our_y = (g * *y).compress().to_bytes();
+            (Secret::Ristretto(y), our_y)
+        }
+        Group::X25519 => {
+            // X25519: generator via Elligator2 over decodeUCoordinate(hash[0:32]); the scalar is
+            // 32 bytes used clamped by the ladder. `scalar_wide[0:32]` supplies it (production
+            // fills all 64 with CSPRNG bytes; the KAT pins the vector's 32-byte `ya`).
+            let g = MontgomeryPoint::map_to_point(&decode_u_255(&gen_hash[..32]));
+            let mut s = Zeroizing::new([0u8; 32]);
+            s.copy_from_slice(&scalar_wide[..32]);
+            let our_y = g.mul_clamped(*s).to_bytes();
+            (Secret::X25519(s), our_y)
+        }
+    };
+    CpaceState { profile, group, sid: sid.to_vec(), ad: ad.to_vec(), secret, our_y }
 }
 
 /// Start CPace with a fresh random scalar from the OS CSPRNG (the production entry point).
-pub fn start(profile: Profile, prk: &[u8], ci: &[u8], sid: &[u8], ad: &[u8]) -> CpaceState {
+pub fn start(profile: Profile, group: Group, prk: &[u8], ci: &[u8], sid: &[u8], ad: &[u8]) -> CpaceState {
     use rand::RngCore;
     let mut wide = Zeroizing::new([0u8; 64]);
     rand::rngs::OsRng.fill_bytes(&mut *wide);
-    start_with_scalar_bytes(profile, prk, ci, sid, ad, &wide)
+    start_with_scalar_bytes(profile, group, prk, ci, sid, ad, &wide)
 }
 
 /// Finish CPace given the peer's `Y` and its associated data: compute `K = peerY^y`,
@@ -206,12 +267,31 @@ pub fn finish_ex(
     peer_y: &[u8],
     peer_ad: &[u8],
 ) -> Result<(Zeroizing<[u8; ISK_LEN]>, [u8; 32])> {
-    let peer = decode_point(peer_y)?;
-    let k_point = peer * *state.y_scalar;
-    if k_point == RistrettoPoint::default() {
-        return Err(CryptoError::Malformed("cpace shared point is identity"));
-    }
-    let k = Zeroizing::new(k_point.compress().to_bytes());
+    // K = scalar_mult_vfy(our_secret, peer_Y); abort on the identity (non-contributory /
+    // low-order). For X25519 the ladder maps low-order inputs to the all-zero output (= G.I).
+    let k: Zeroizing<[u8; 32]> = match &state.secret {
+        Secret::Ristretto(y) => {
+            let peer = decode_ristretto(peer_y)?;
+            let k_point = peer * **y;
+            if k_point == RistrettoPoint::default() {
+                return Err(CryptoError::Malformed("cpace shared point is identity"));
+            }
+            Zeroizing::new(k_point.compress().to_bytes())
+        }
+        Secret::X25519(s) => {
+            if peer_y.len() != Y_LEN {
+                return Err(CryptoError::Malformed("cpace point length"));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(peer_y);
+            let k_point = MontgomeryPoint(arr).mul_clamped(**s);
+            let kb = k_point.to_bytes();
+            if kb == [0u8; 32] {
+                return Err(CryptoError::Malformed("cpace shared point is identity"));
+            }
+            Zeroizing::new(kb)
+        }
+    };
 
     // transcript_oc = o_cat(lv_cat(Ya,ADa), lv_cat(Yb,ADb)) — symmetric (role-free).
     let ours = lv_cat(&[&state.our_y, &state.ad]);
@@ -219,9 +299,9 @@ pub fn finish_ex(
     let transcript = o_cat(&ours, &theirs);
     let th1 = crate::hash::fingerprint::<32>(&[&transcript]);
 
-    // ISK = H( lv_cat(DSI_ISK, sid, K) || transcript ). DSI_ISK is the full
-    // "CPaceRistretto255_ISK" label (draft §7.2: G.DSI || "_ISK") — do NOT re-suffix it.
-    let mut isk_input = lv_cat(&[DSI_ISK, &state.sid, &*k]);
+    // ISK = H( lv_cat(DSI_ISK, sid, K) || transcript ). DSI_ISK is the full group label
+    // (draft §7.2: G.DSI || "_ISK") — do NOT re-suffix it.
+    let mut isk_input = lv_cat(&[state.group.dsi_isk(), &state.sid, &*k]);
     isk_input.extend_from_slice(&transcript);
 
     let full = hash64(state.profile, &isk_input);
@@ -237,13 +317,15 @@ mod tests {
     /// Two honest parties with the same (prk, ci, sid) agree on the ISK.
     #[test]
     fn agreement_both_profiles() {
-        for profile in [Profile::Talkrypt, Profile::Draft] {
-            let (prk, ci, sid) = (b"prk-shared-xxxxxxxxxxxxxxxxxxxxxx", b"ci", b"sid-0123456789ab");
-            let a = start(profile, prk, ci, sid, b"");
-            let b = start(profile, prk, ci, sid, b"");
-            let ka = finish(&a, &b.message(), b"").unwrap();
-            let kb = finish(&b, &a.message(), b"").unwrap();
-            assert_eq!(*ka, *kb, "{profile:?}: honest parties must agree");
+        for group in [Group::Ristretto255, Group::X25519] {
+            for profile in [Profile::Talkrypt, Profile::Draft] {
+                let (prk, ci, sid) = (b"prk-shared-xxxxxxxxxxxxxxxxxxxxxx", b"ci", b"sid-0123456789ab");
+                let a = start(profile, group, prk, ci, sid, b"");
+                let b = start(profile, group, prk, ci, sid, b"");
+                let ka = finish(&a, &b.message(), b"").unwrap();
+                let kb = finish(&b, &a.message(), b"").unwrap();
+                assert_eq!(*ka, *kb, "{group:?}/{profile:?}: honest parties must agree");
+            }
         }
     }
 
@@ -251,20 +333,22 @@ mod tests {
     #[test]
     fn wrong_password_disagrees() {
         let (ci, sid) = (b"ci", b"sid-0123456789ab");
-        let a = start(Profile::Draft, b"prk-A-xxxxxxxxxxxxxxxxxxxxxxxxxx", ci, sid, b"");
-        let b = start(Profile::Draft, b"prk-B-yyyyyyyyyyyyyyyyyyyyyyyyyy", ci, sid, b"");
-        let ka = finish(&a, &b.message(), b"").unwrap();
-        let kb = finish(&b, &a.message(), b"").unwrap();
-        assert_ne!(*ka, *kb, "mismatched prk must not agree");
+        for group in [Group::Ristretto255, Group::X25519] {
+            let a = start(Profile::Draft, group, b"prk-A-xxxxxxxxxxxxxxxxxxxxxxxxxx", ci, sid, b"");
+            let b = start(Profile::Draft, group, b"prk-B-yyyyyyyyyyyyyyyyyyyyyyyyyy", ci, sid, b"");
+            let ka = finish(&a, &b.message(), b"").unwrap();
+            let kb = finish(&b, &a.message(), b"").unwrap();
+            assert_ne!(*ka, *kb, "{group:?}: mismatched prk must not agree");
+        }
     }
 
-    /// The peer-Y decoder is total on arbitrary bytes (no panic) and rejects bad input.
+    /// The Ristretto peer-Y decoder is total on arbitrary bytes (no panic) and rejects bad input.
     #[test]
     fn decode_point_is_total() {
-        assert!(decode_point(&[]).is_err());
-        assert!(decode_point(&[0u8; 31]).is_err());
-        assert!(decode_point(&[0xFFu8; 32]).is_err()); // not a valid encoding
-        assert!(decode_point(&[0u8; 32]).is_err()); // identity
+        assert!(decode_ristretto(&[]).is_err());
+        assert!(decode_ristretto(&[0u8; 31]).is_err());
+        assert!(decode_ristretto(&[0xFFu8; 32]).is_err()); // not a valid encoding
+        assert!(decode_ristretto(&[0u8; 32]).is_err()); // identity
     }
 
     /// Internal byte-KAT lock for the TALKRYPT profile (project hash): pins our own
@@ -276,8 +360,8 @@ mod tests {
         let (ci, sid) = (b"\x0bA_initiator", b"\x10sid-fixed-12345");
         let sa = [0x11u8; 64];
         let sb = [0x22u8; 64];
-        let a = start_with_scalar_bytes(Profile::Talkrypt, prk, ci, sid, b"", &sa);
-        let b = start_with_scalar_bytes(Profile::Talkrypt, prk, ci, sid, b"", &sb);
+        let a = start_with_scalar_bytes(Profile::Talkrypt, Group::Ristretto255, prk, ci, sid, b"", &sa);
+        let b = start_with_scalar_bytes(Profile::Talkrypt, Group::Ristretto255, prk, ci, sid, b"", &sb);
         let k = finish(&a, &b.message(), b"").unwrap();
         // Deterministic given fixed scalars: agreement + a stable, non-zero ISK.
         assert_eq!(*k, *finish(&b, &a.message(), b"").unwrap());
@@ -300,7 +384,7 @@ mod tests {
         let g_exp = hx("222b6b195fe84b1652badb6f6a3ae3d24341e7306967f0b8115b40d5698c7e56");
         let g = RistrettoPoint::from_uniform_bytes(&hash64(
             Profile::Draft,
-            &generator_string(&prs, &ci, &sid),
+            &generator_string(Group::Ristretto255.dsi_gen(), &prs, &ci, &sid),
         ));
         assert_eq!(g.compress().to_bytes().to_vec(), g_exp, "B.3 generator mismatch");
 
@@ -315,8 +399,8 @@ mod tests {
         wb[..32].copy_from_slice(&yb);
         // B.3 uses non-empty associated data ADa="ADa", ADb="ADb" (they enter the
         // transcript, hence the ISK, but not g/Ya/Yb/K).
-        let a = start_with_scalar_bytes(Profile::Draft, &prs, &ci, &sid, b"ADa", &wa);
-        let b = start_with_scalar_bytes(Profile::Draft, &prs, &ci, &sid, b"ADb", &wb);
+        let a = start_with_scalar_bytes(Profile::Draft, Group::Ristretto255, &prs, &ci, &sid, b"ADa", &wa);
+        let b = start_with_scalar_bytes(Profile::Draft, Group::Ristretto255, &prs, &ci, &sid, b"ADb", &wb);
         assert_eq!(
             a.message().to_vec(),
             hx("d6bac480f2c386c394efc7c47adb9925dcd2630b64f240c50f8d0eec482b9157"),
@@ -332,5 +416,78 @@ mod tests {
         // 64-byte SHA-512. Compare the 32-byte prefix our API exposes.
         let k = finish(&a, &b.message(), b"ADb").unwrap();
         assert_eq!(&*k, &isk_oc[..ISK_LEN], "B.3 ISK_OC prefix mismatch");
+    }
+
+    /// Plan 0009 I: verify the vendored Elligator2 map matches the IRTF CPace §B.1.1
+    /// `calculate_generator` vector — i.e. `map_to_point(decodeUCoordinate(SHA512(gen_str)[0:32]))`
+    /// equals the published generator `g`. This pins that the crate's map is the RFC9380
+    /// `map_to_curve_elligator2` CPACE-X25519-SHA512 expects, before building the suite on it.
+    #[test]
+    fn cpace_x25519_b1_1_generator_kat() {
+        use curve25519_elligator2::MontgomeryPoint;
+        fn hx(s: &str) -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        }
+        // SHA512(gen_str)[0:32] from B.1.1.
+        let mut hash: [u8; 32] =
+            hx("92806dc608984dbf4e4aae478c6ec453ae979cc01ecc1a2a7cf49f5cee56551b").try_into().unwrap();
+        // decodeUCoordinate(.,255): clear the top bit of the last byte (here already clear).
+        hash[31] &= 0x7f;
+        let g = MontgomeryPoint::map_to_point(&hash);
+        let expected = hx("64e8099e3ea682cfdc5cb665c057ebb514d06bf23ebc9f743b51b82242327074");
+        assert_eq!(g.to_bytes().to_vec(), expected, "CPace §B.1.1 generator mismatch");
+    }
+
+    /// Byte-exact KAT for the full CPACE-X25519-SHA512 flow against IRTF CPace §B.1.2–B.1.6
+    /// (symmetric/`oc` transcript — the ordering our `finish` uses): drives both parties with
+    /// the vector's fixed `ya`/`yb` and checks `Ya`, `Yb`, and the ISK (first 32 bytes of the
+    /// 64-byte SHA-512 output, which is what our API exposes).
+    #[test]
+    fn cpace_x25519_b1_full_kat() {
+        fn hx(s: &str) -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        }
+        let prs = b"Password";
+        let ci = hx("6f630b425f726573706f6e6465720b415f696e69746961746f72"); // oc\x0bB_responder\x0bA_initiator
+        let sid = hx("7e4b4791d6a8ef019b936c79fb7f2c57");
+        // ya/yb (little-endian 32-byte scalars), left-padded into the 64-byte entry (X25519
+        // uses bytes [0:32]).
+        let mut wa = [0u8; 64];
+        wa[..32].copy_from_slice(&hx("21b4f4bd9e64ed355c3eb676a28ebedaf6d8f17bdc365995b319097153044080"));
+        let mut wb = [0u8; 64];
+        wb[..32].copy_from_slice(&hx("848b0779ff415f0af4ea14df9dd1d3c29ac41d836c7808896c4eba19c51ac40a"));
+
+        let a = start_with_scalar_bytes(Profile::Draft, Group::X25519, prs, &ci, &sid, b"ADa", &wa);
+        let b = start_with_scalar_bytes(Profile::Draft, Group::X25519, prs, &ci, &sid, b"ADb", &wb);
+        assert_eq!(a.message().to_vec(), hx("1b02dad6dbd29a07b6d28c9e04cb2f184f0734350e32bb7e62ff9dbcfdb63d15"), "B.1.2 Ya");
+        assert_eq!(b.message().to_vec(), hx("20cda5955f82c4931545bcbf40758ce1010d7db4db2a907013d79c7a8fcf957f"), "B.1.3 Yb");
+        // Symmetric ISK (B.1.6), 64-byte SHA-512; our API exposes the first 32 bytes.
+        let isk_full = hx("5cc27e49679423f81a37d7521d9fb1327c840d2ea4a1543652e7de5cabb89ebad27d24761b3288a3fd5764b441ecb78d30abc26161ff45ea297bb311dde04727");
+        let ka = finish(&a, &b.message(), b"ADb").unwrap();
+        let kb = finish(&b, &a.message(), b"ADa").unwrap();
+        assert_eq!(*ka, *kb, "both sides agree");
+        assert_eq!(&*ka, &isk_full[..ISK_LEN], "B.1.6 symmetric ISK prefix mismatch");
+    }
+
+    /// Plan 0009 I smoke test: the vendored (serial-only) `curve25519-elligator2` crate
+    /// provides exactly what CPace-X25519 (draft §9.5.1) needs — an Elligator2 generator map
+    /// (`map_to_point`) and the X25519 ladder (`mul_base_clamped`/`mul_clamped`) — and a
+    /// CPace-shaped Diffie-Hellman over an Elligator2-mapped generator agrees on both sides.
+    /// (Full CPACE-X25519-SHA512 byte-exactness + KAT lands with the suite wiring.)
+    #[test]
+    fn elligator2_x25519_generator_dh_agrees() {
+        use curve25519_elligator2::MontgomeryPoint;
+        // Generator from a (here fixed) 32-byte "hash" via Elligator2 — never the identity.
+        let gen = MontgomeryPoint::map_to_point(&[0x5au8; 32]);
+        assert_ne!(gen.to_bytes(), [0u8; 32], "mapped generator must not be the identity");
+        // Two parties' scalars; CPace-style: Ya = ya*G, Yb = yb*G, K = ya*Yb = yb*Ya.
+        let ya = [0x11u8; 32];
+        let yb = [0x22u8; 32];
+        let ya_pub = gen.mul_clamped(ya);
+        let yb_pub = gen.mul_clamped(yb);
+        let k_a = yb_pub.mul_clamped(ya);
+        let k_b = ya_pub.mul_clamped(yb);
+        assert_eq!(k_a.to_bytes(), k_b.to_bytes(), "X25519 DH over the mapped generator must agree");
+        assert_ne!(k_a.to_bytes(), [0u8; 32], "shared secret must be non-zero");
     }
 }

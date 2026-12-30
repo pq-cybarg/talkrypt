@@ -4,7 +4,10 @@
 resolver = "2"
 members = ["crates/*"]
 # `fuzz/` is a cargo-fuzz package built only via `cargo fuzz`, not the workspace.
-exclude = ["fuzz"]
+# `third-party/curve25519-elligator2` is a vendored path dep of talkrypt-crypto (pq-pake only);
+# exclude it so `cargo test --workspace` does not build its own (statistical) tests and its
+# dev-deps stay out of the workspace lock. ([patch.*] vendored crates need no exclude.)
+exclude = ["fuzz", "third-party/curve25519-elligator2"]
 
 [workspace.package]
 edition = "2021"
