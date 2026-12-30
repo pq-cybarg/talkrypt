@@ -11,14 +11,18 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use talkrypt_crypto::cpace::{self, Profile};
+use talkrypt_crypto::cpace::{self, Group, Profile};
 
 fuzz_target!(|data: &[u8]| {
-    // A fixed local state; the fuzzed bytes stand in for the peer's Y and its AD.
+    // A fixed local state; the fuzzed bytes stand in for the peer's Y and its AD. Cover BOTH
+    // groups: Ristretto255 (compressed-point decode) and X25519 (u-coordinate + ladder).
     let scalar = [7u8; 64];
-    for profile in [Profile::Talkrypt, Profile::Draft] {
-        let st = cpace::start_with_scalar_bytes(profile, b"fuzz-prk", b"ci", b"sid-fuzz", b"ad", &scalar);
-        // Must be total on arbitrary peer bytes (never panic); Err is fine.
-        let _ = cpace::finish(&st, data, data);
+    for group in [Group::Ristretto255, Group::X25519] {
+        for profile in [Profile::Talkrypt, Profile::Draft] {
+            let st =
+                cpace::start_with_scalar_bytes(profile, group, b"fuzz-prk", b"ci", b"sid-fuzz", b"ad", &scalar);
+            // Must be total on arbitrary peer bytes (never panic); Err is fine.
+            let _ = cpace::finish(&st, data, data);
+        }
     }
 });
