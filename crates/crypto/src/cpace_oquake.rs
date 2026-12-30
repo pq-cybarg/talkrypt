@@ -75,7 +75,7 @@ pub fn initiator_start(
     sid: &[u8],
     ad: &[u8],
 ) -> (Initiator, [u8; cpace::Y_LEN]) {
-    let st = cpace::start(profile, prs, ci, sid, ad);
+    let st = cpace::start(profile, cpace::Group::X25519, prs, ci, sid, ad);
     let ya = st.message();
     (Initiator { prs: prs.to_vec(), cpace: st, key1: None, th1: None, tempo: None, msg1: Vec::new() }, ya)
 }
@@ -88,7 +88,7 @@ pub fn responder_start(
     sid: &[u8],
     ad: &[u8],
 ) -> (Responder, [u8; cpace::Y_LEN]) {
-    let st = cpace::start(profile, prs, ci, sid, ad);
+    let st = cpace::start(profile, cpace::Group::X25519, prs, ci, sid, ad);
     let yb = st.message();
     (Responder { prs: prs.to_vec(), cpace: st, key1: None, th1: None, key: None }, yb)
 }

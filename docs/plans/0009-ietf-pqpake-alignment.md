@@ -295,6 +295,34 @@ cross-implementation-chosen salt.
   constants (`OQP_U`/`OQP_S`) — carrying those too (for a registrar that chose different ids)
   is a trivial further v-bump if a concrete interop need arises.
 
+## Increment I — CPace-X25519 (draft §9.5.1 / CPACE-X25519-SHA512), DONE
+
+"Why Ristretto? it's not PQ" — correct that *neither* Ristretto255 nor X25519 is PQ; CPace is
+the classical, non-load-bearing half (all PQ security is the ML-KEM/OQUAKE side). Increment B
+chose Ristretto255 because `curve25519-dalek` ships a vetted hash-to-group only for it; raw
+X25519 needs an Elligator2-to-Montgomery map dalek doesn't expose, and hand-rolling it is
+forbidden. The pq-pake draft (§9.5.1) nonetheless specifies CPACE-X25519-SHA512, so increment I
+moves the hybrid combiners onto X25519.
+
+- **I-1 (vendor, PR #186):** vendored the Tor Project's `curve25519-elligator2` into
+  `third-party/` (serial-only; **AVX/RUSTSEC-2026-0620 surface removed** by forcing the serial
+  backend + deleting `src/backend/vector/`), optional under `pq-pake`, audit-scanned. See
+  `third-party/curve25519-elligator2/TALKRYPT-PATCH.md`.
+- **I-2 (this PR):** `crates/crypto/src/cpace.rs` gains a `Group { Ristretto255, X25519 }`
+  dimension (alongside the `Profile` hash dimension). The X25519 generator is
+  `map_to_curve_elligator2(decodeUCoordinate(SHA512(gen_str)[0:32], 255))` via the vendored
+  crate; `scalar_mult`/`scalar_mult_vfy` is the X25519 ladder (`mul_clamped`, abort on the
+  all-zero/low-order result). **Byte-exact to the IRTF CPace §B.1.1 generator and §B.1.6
+  (symmetric) full ISK vectors** (generator, Ya, Yb, K, ISK). The B.3 Ristretto255 KAT still
+  passes. Both hybrid combiners (`cpace_oquake`, `cpace_oquake_plus`) now key CPace over
+  **X25519** — TK's PAKE combiners no longer use Ristretto255 (it stays available in `cpace.rs`
+  for the standalone suite). CpaceOquakePlus's PC-KEM remains X-Wing (increment G), so it now
+  matches draft §9.5.1 on both the CPace group and the confirmation KEM.
+- **Still a talkrypt profile for the combined output:** the combiner's final-key KDF + message
+  framing are house (not the draft's exact CPaceOQUAKE+ combiner/§C.5 encodings), so App. E.5
+  byte-interop of the *combined* transcript is still out of scope; the CPace sub-protocol itself
+  is now draft-byte-exact.
+
 ## Non-goals / guardrails
 
 - Stays **experimental and off by default**; the stable Argon2-fold password mode and the

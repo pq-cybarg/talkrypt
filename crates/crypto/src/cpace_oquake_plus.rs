@@ -100,7 +100,7 @@ pub fn initiator_start(
     // password) — the inner OQUAKE+ stage uses the same `v`, and the host keys CPace over its
     // stored `v`, so all three agree (draft §8.3).
     let (v, seed) = oquake_plus::gen_verifier_material(profile, kem, prs, salt, u, s)?;
-    let st = cpace::start(cpace_profile, &v[..], ci, sid, ad);
+    let st = cpace::start(cpace_profile, cpace::Group::X25519, &v[..], ci, sid, ad);
     let ya = st.message();
     Ok((
         Initiator { kem, v, seed, cpace: st, key1: None, th1: None, plus: None, msg1: Vec::new(), msg2: Vec::new() },
@@ -118,7 +118,7 @@ pub fn responder_start(
 ) -> (Responder, [u8; cpace::Y_LEN]) {
     // CPace stage keyed by the verifier's `v` so both peers agree (the client derives the
     // same `v` from its password via GenVerifierMaterial inside `oquake_plus::init`).
-    let st = cpace::start(cpace_profile, &verifier.v[..], ci, sid, ad);
+    let st = cpace::start(cpace_profile, cpace::Group::X25519, &verifier.v[..], ci, sid, ad);
     let yb = st.message();
     (
         Responder {
