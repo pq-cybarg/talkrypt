@@ -1,0 +1,100 @@
+# VENDORED + PATCHED copy of curve25519-elligator2 0.1.0-alpha.2
+# (upstream: https://github.com/jmwample/curve25519-dalek/tree/main/curve25519-elligator2).
+# talkrypt uses it ONLY for the classical, non-load-bearing CPace-X25519 Elligator2 generator
+# map. See TALKRYPT-PATCH.md for the full rationale and the serial-only / AVX-excluded patch.
+#
+# Patches vs the published crate:
+#  * build.rs REPLACED to force `curve25519_dalek_backend="serial"` (never simd) — removes the
+#    AVX2 / AVX-512-IFMA scalar-mul surface (RUSTSEC-2026-0620). Drops the `rustc_version`
+#    build-dependency.
+#  * `src/backend/vector/` (the AVX code) deleted; `benches/` deleted.
+#  * simd/fiat-only dependencies removed (curve25519-dalek-derive, cpufeatures, fiat-crypto).
+#  * publish = false.
+
+[package]
+edition = "2021"
+rust-version = "1.60.0"
+name = "curve25519-elligator2"
+version = "0.1.0-alpha.2"
+authors = [
+    "Isis Lovecruft <isis@patternsinthevoid.net>",
+    "Henry de Valence <hdevalence@hdevalence.ca>",
+    "jmwample",
+]
+build = "build.rs"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Vendored (serial-only) curve25519 + Elligator2, for talkrypt's classical CPace-X25519 half."
+license = "BSD-3-Clause"
+repository = "https://github.com/jmwample/curve25519-dalek/tree/main/curve25519-elligator2"
+publish = false
+
+[lib]
+name = "curve25519_elligator2"
+path = "src/lib.rs"
+
+[dependencies.cfg-if]
+version = "1"
+
+[dependencies.digest]
+version = "0.10"
+optional = true
+default-features = false
+
+[dependencies.rand_core]
+version = "0.6.4"
+optional = true
+default-features = false
+
+[dependencies.subtle]
+version = "2.6.0"
+default-features = false
+
+[dependencies.zeroize]
+version = "1"
+optional = true
+default-features = false
+
+[dev-dependencies.hex]
+version = "0.4.2"
+
+[dev-dependencies.rand]
+version = "0.8"
+
+[dev-dependencies.rand_core]
+version = "0.6"
+features = ["getrandom"]
+default-features = false
+
+[dev-dependencies.sha2]
+version = "0.10"
+default-features = false
+
+[features]
+alloc = ["zeroize?/alloc"]
+default = [
+    "alloc",
+    "precomputed-tables",
+    "zeroize",
+    "elligator2",
+]
+digest = [
+    "dep:digest",
+    "elligator2",
+]
+elligator2 = []
+legacy_compatibility = []
+precomputed-tables = []
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = [
+    "cfg(allow_unused_unsafe)",
+    'cfg(curve25519_dalek_backend, values("fiat", "serial", "simd"))',
+    'cfg(curve25519_dalek_diagnostics, values("build"))',
+    'cfg(curve25519_dalek_bits, values("32", "64"))',
+    "cfg(nightly)",
+]

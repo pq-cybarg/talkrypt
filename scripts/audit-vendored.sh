@@ -51,11 +51,15 @@ VENDORED_IGNORES=(
                      # third-party/rsa/TALKRYPT-PATCH.md. Advisory matches by version only.
 )
 
-# Discover the vendored crates: every `path = "third-party/<dir>"` referenced from
-# a [patch.*] table in the root Cargo.toml. These are exactly the crates that take
-# over a crates.io/git coordinate and thus escape registry-source auditing.
+# Discover the vendored crates: every `third-party/<dir>` referenced as a `path = …`
+# dependency anywhere in the workspace. Most take over a crates.io/git coordinate via a
+# [patch.*] table in the root Cargo.toml; some (e.g. curve25519-elligator2, a vendored
+# serial-only Elligator2 used only by the pq-pake CPace-X25519 half) are a direct optional
+# path dependency of a crate manifest. Either way they escape registry-source auditing and
+# must be scanned here.
 mapfile -t VENDOR_DIRS < <(
-  grep -oE 'third-party/[A-Za-z0-9_.-]+' Cargo.toml | sort -u
+  grep -rhoE 'third-party/[A-Za-z0-9_.-]+' Cargo.toml crates/*/Cargo.toml 2>/dev/null \
+    | sed -E 's#.*(third-party/[A-Za-z0-9_.-]+).*#\1#' | sort -u
 )
 
 if [ "${#VENDOR_DIRS[@]}" -eq 0 ]; then

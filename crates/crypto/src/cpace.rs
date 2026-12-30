@@ -333,4 +333,26 @@ mod tests {
         let k = finish(&a, &b.message(), b"ADb").unwrap();
         assert_eq!(&*k, &isk_oc[..ISK_LEN], "B.3 ISK_OC prefix mismatch");
     }
+
+    /// Plan 0009 I smoke test: the vendored (serial-only) `curve25519-elligator2` crate
+    /// provides exactly what CPace-X25519 (draft §9.5.1) needs — an Elligator2 generator map
+    /// (`map_to_point`) and the X25519 ladder (`mul_base_clamped`/`mul_clamped`) — and a
+    /// CPace-shaped Diffie-Hellman over an Elligator2-mapped generator agrees on both sides.
+    /// (Full CPACE-X25519-SHA512 byte-exactness + KAT lands with the suite wiring.)
+    #[test]
+    fn elligator2_x25519_generator_dh_agrees() {
+        use curve25519_elligator2::MontgomeryPoint;
+        // Generator from a (here fixed) 32-byte "hash" via Elligator2 — never the identity.
+        let gen = MontgomeryPoint::map_to_point(&[0x5au8; 32]);
+        assert_ne!(gen.to_bytes(), [0u8; 32], "mapped generator must not be the identity");
+        // Two parties' scalars; CPace-style: Ya = ya*G, Yb = yb*G, K = ya*Yb = yb*Ya.
+        let ya = [0x11u8; 32];
+        let yb = [0x22u8; 32];
+        let ya_pub = gen.mul_clamped(ya);
+        let yb_pub = gen.mul_clamped(yb);
+        let k_a = yb_pub.mul_clamped(ya);
+        let k_b = ya_pub.mul_clamped(yb);
+        assert_eq!(k_a.to_bytes(), k_b.to_bytes(), "X25519 DH over the mapped generator must agree");
+        assert_ne!(k_a.to_bytes(), [0u8; 32], "shared secret must be non-zero");
+    }
 }
