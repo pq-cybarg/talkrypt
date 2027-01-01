@@ -334,5 +334,9 @@ moves the hybrid combiners onto X25519.
 
 `draft-vos-cfrg-pqpake` (OQUAKE §6, CPaceOQUAKE §7, aPAKE §8, security §11, vectors
 App. E); [BJ26] game-based QROM; [ABJ25] NoIC; [HR24]/[LL24] sequential PAKE combiner;
-[LLH24]/[Gu24] PAKE→aPAKE; Kemeleon encoding draft. See also
-`docs/formal/oquake-uc-proof.md` and `docs/compliance/fv-gap.md` (O-a).
+[LLH24]/[Gu24] PAKE→aPAKE; `draft-irtf-cfrg-cpace` (CPace, §7.2 groups, App. B KATs);
+`draft-connolly-cfrg-xwing-kem` (X-Wing); Kemeleon encoding draft. See also
+`docs/formal/oquake-uc-proof.md` (OQUAKE/OQUAKE+ UC),
+`docs/formal/hybrid-pake-combiner-security.md` (the sequential combiner + X-Wing + CPace-group
+written argument — the "+ formal" for the hybrid/augmented modes), and
+`docs/compliance/fv-gap.md` (rows O-a, O-b).

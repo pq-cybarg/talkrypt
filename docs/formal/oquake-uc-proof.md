@@ -227,3 +227,8 @@ tracked below.
 - Full mechanization of hops 1→2 and 2→3 *inside* `OquakeUcPQ.ec` (presently imported
   from `ConfidentialityQROM.ec` and cited); and discharging (A)/(R) query-counting
   bounds rather than axiomatizing them.
+
+The **hybrid** modes built on this core (the `CPace ∘ OQUAKE` sequential combiner and the
+X-Wing confirmation KEM, plan 0009 C–I) are argued separately in
+`docs/formal/hybrid-pake-combiner-security.md` (written; no new EC model — fv-gap row O-b). CPace
+is classical, non-load-bearing; it cannot weaken this core's PQ guarantee.
